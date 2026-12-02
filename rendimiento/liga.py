@@ -34,6 +34,7 @@ HIST_SIMS = 120
 PRACTICAL = .005          # por debajo de este margen en miles de simulaciones se da por resuelto en la práctica
 MIN_INACTIVE_WARS = 3     # sin atacar en tantas guerras seguidas se da por hecho que no atacará
 USE_PRIOR_WEIGHT = 2      # peso de la media del clan frente al historial de la cuenta
+OTHER_USE_WEIGHT = .5     # en la asistencia, una guerra normal pesa la mitad que una de liga (también cuenta, pero se parece menos)
 SHIFTS = (-1.28, -.52, 0.0, .52, 1.28)   # cinco tipos de día, de muy malo a muy bueno, igual de probables
 
 
@@ -333,7 +334,7 @@ def fit(L, rng=None, data=None, hp=None, light=False, on=None):
         n = sum(v for k, v in seen.items() if k[0] == c["tag"])
         rate[c["tag"]] = (sum(v for k, v in used.items() if k[0] == c["tag"]) + modelo.PRIOR["use"] * USE_PRIOR_WEIGHT) / (n + USE_PRIOR_WEIGHT)
     now = L.get("now") or cut or 0
-    hist = modelo.usage_rates(data.get("usage") or [], now, skip=set(ends), cwl=L.get("cwl", True)) if now else {}
+    hist = modelo.usage_rates(data.get("usage") or [], now, skip=set(ends), cwl=L.get("cwl", True), other=OTHER_USE_WEIGHT) if now else {}
     model = {"prob": prob, "seen": seen, "used": used, "rate": rate, "hist": hist, "sigma": prob.info.get("war_sigma", modelo.PRIOR["war_sigma"]), "aim": {}, "levels": {}}
     for c in L["clans"]:
         model["aim"][c["tag"]], model["levels"][c["tag"]] = _clan_habits(L, model, c["tag"])
@@ -1080,12 +1081,140 @@ def build(L, cfg=None, hist=None, seed=None, data=None, progress=None):
         out_plans.append({"round": g["round"], "state": g["state"], "rival": rival, "rival_name": nm[rival], "deduced": bool(g.get("deduced")), "known": g["war"] is not None, **p})
     info = {k: v for k, v in model["prob"].info.items()}
     hist["_bt"] = errs
+    days = war_days(L, sim, out_plans, tag, model, inactive)
     return {"state": _phase(L), "season": L["season"], "league": L.get("league"), "size": L["size"], "rounds_total": L["rounds_total"],
             "rounds_done": max([w["round"] for w in ended(L)], default=0), "us": tag, "us_name": nm[tag], "clans": n,
             "zones": zones, "table": rows, "games": games, "needs": need, "bench": bench(L, model, tag, inactive, sim, plans), "log": log, "plans": out_plans,
             "bounds": bounds[tag], "ranks": [round(v, 4) for v in ranks], "ranks_all": [round(v, 4) for v in all_in["ranks"][tag]], "ranks_plan": [round(v, 4) for v in with_plan["ranks"][tag]],
             "inactive": sorted(_name_of(L, t) for t in inactive), "inactive_auto": {_name_of(L, t): v for t, v in auto.items() if t in inactive},
-            "backtest": bt, "hist": hist, "attacks": len(attacks_of(L)), "model": info}
+            "backtest": bt, "hist": hist, "attacks": len(attacks_of(L)), "model": info,
+            "days": days, "forecast": forecast(days, ranks, zones, rows, tag), "cover": history_cover(L, data)}
+
+
+def _hits(side, other):
+    """Ataques hechos por cada cuenta de un lado, con el puesto y el TH de la aldea atacada."""
+    where = {m["tag"]: m for m in other["members"]}
+    return {m["tag"]: [{"real": True, "tag": a["def"], "pos": (where.get(a["def"]) or {}).get("pos"), "name": (where.get(a["def"]) or {}).get("name"),
+                        "th": (where.get(a["def"]) or {}).get("th"), "stars": a["stars"], "pct": a["pct"]} for a in sorted(m["atk"], key=lambda a: a["order"])]
+            for m in side["members"]}
+
+
+def _planned(p):
+    """Ataques del plan por cuenta atacante y por aldea atacada."""
+    by_a, by_b = {}, {}
+    for x in (p or {}).get("assign") or []:
+        by_a.setdefault(x["a_tag"], []).append({"real": False, "tag": x["b_tag"], "pos": x["b_pos"], "name": x["b"], "th": x["b_th"], "stars": x.get("e", x["stars"]),
+                                                "final": x["stars"], "pct": x.get("pct"), "p3": x["p3"], "tier": x.get("tier")})
+        by_b.setdefault(x["b_tag"], []).append({"real": False, "tag": x["a_tag"], "pos": x["a_pos"], "name": x["a"], "th": x["a_th"], "stars": x.get("e", x["stars"]),
+                                                "final": x["stars"], "pct": x.get("pct"), "p3": x["p3"], "tier": x.get("tier")})
+    return by_a, by_b
+
+
+def _map_side(side, other, plan_me, plan_them):
+    """Cada cuenta de un lado: lo que hace (o se espera que haga) y lo que le hacen (o se espera que le hagan)."""
+    made, got = _hits(side, other), _hits(other, side)
+    recv = {}
+    for hits in got.values():
+        for h in hits:
+            recv.setdefault(h["tag"], [])
+    for m in other["members"]:
+        for h in got[m["tag"]]:
+            recv[h["tag"]].append({**h, "tag": m["tag"], "pos": m["pos"], "name": m["name"], "th": m["th"]})
+    p_make, _ = _planned(plan_me)
+    _, p_take = _planned(plan_them)
+    out = []
+    for m in sorted(side["members"], key=lambda m: m["pos"]):
+        make = made[m["tag"]] + p_make.get(m["tag"], [])
+        take = recv.get(m["tag"], []) + p_take.get(m["tag"], [])
+        real_best = max([h["stars"] for h in take if h["real"]], default=None)
+        plan_best = max([h["final"] for h in take if not h["real"]], default=None)
+        out.append({"tag": m["tag"], "name": m["name"], "th": m["th"], "pos": m["pos"], "make": make, "take": take,
+                    "make_exp": round(sum(h["stars"] for h in make), 2) if make else None,
+                    "make_pct": round(sum(h["pct"] or 0 for h in make) / len(make), 1) if make else None,
+                    "take_exp": round(max(x for x in (real_best, plan_best) if x is not None), 2) if take else None,
+                    "take_real": real_best})
+    return out
+
+
+def war_days(L, sim, plans, tag, model=None, inactive=()):
+    """Un día por guerra del clan: el resultado si ya se jugó y, si no, el % de ganarla, el marcador esperado y qué se
+    espera de cada cuenta de los dos lados: estrellas que hará y estrellas que le harán (su mapa)."""
+    nm = names(L)
+    days = []
+    for w in ended(L):
+        if tag not in (w["a"]["tag"], w["b"]["tag"]):
+            continue
+        me, ot = (w["a"], w["b"]) if w["a"]["tag"] == tag else (w["b"], w["a"])
+        r = war_result(me, ot)
+        days.append({"round": w["round"], "state": "warEnded", "date": _date(w.get("end")), "rival": ot["tag"], "rival_name": nm.get(ot["tag"], ot["name"]),
+                     "result": "win" if r > 0 else "lose" if r < 0 else "tie", "win": 1.0 if r > 0 else 0.0,
+                     "us": {"stars": me["stars"], "pct": round(me["pct"], 1), "attacks": me["attacks"]}, "them": {"stars": ot["stars"], "pct": round(ot["pct"], 1), "attacks": ot["attacks"]},
+                     "players": _map_side(me, ot, None, None), "rivals": _map_side(ot, me, None, None)})
+    by_key = {(p["round"], p["rival"]): p for p in plans}
+    games = pending(L)
+    for g in sim["games"]:
+        if tag not in (g["a"], g["b"]):
+            continue
+        a = g["a"] == tag
+        rival = g["b"] if a else g["a"]
+        game = next(x for x in games if x["a"] == g["a"] and x["b"] == g["b"])
+        me, ot = _members(L, game, tag), _members(L, game, rival)
+        if game["state"] != "inWar":       # en preparación o sin jugar, los ataques de la alineación no cuentan
+            me, ot = {**me, "members": [{**m, "atk": []} for m in me["members"]]}, {**ot, "members": [{**m, "atk": []} for m in ot["members"]]}
+        p = by_key.get((g["round"], rival)) or {}
+        theirs = None
+        if model is not None:
+            try:
+                theirs = war_plan(L, model, game, rival)
+            except Exception:      # noqa: BLE001 — sin plan del rival el mapa sale solo con lo nuestro
+                theirs = None
+        days.append({"round": g["round"], "state": g["state"], "deduced": bool(g.get("deduced")), "known": game["war"] is not None,
+                     "date": _date(game.get("end")), "rival": rival, "rival_name": nm[rival],
+                     "win": round(g["win_a" if a else "win_b"], 4), "lose": round(g["win_b" if a else "win_a"], 4),
+                     "us": _cur(L, g, "a" if a else "b"), "them": _cur(L, g, "b" if a else "a"),
+                     "exp": {"us": g["ax" if a else "bx"], "them": g["bx" if a else "ax"], "us_lo": g["alo" if a else "blo"], "us_hi": g["ahi" if a else "bhi"],
+                             "them_lo": g["blo" if a else "alo"], "them_hi": g["bhi" if a else "ahi"], "us_pct": g["ap" if a else "bp"], "them_pct": g["bp" if a else "ap"]},
+                     "plan_win": p.get("win"), "plan_final": p.get("final"), "matrix": p.get("matrix"),
+                     "players": _map_side(me, ot, p, theirs), "rivals": _map_side(ot, me, theirs, p)})
+    days.sort(key=lambda d: (d["round"] is None, d["round"] or 0, d["rival_name"]))
+    return days
+
+
+def history_cover(L, data):
+    """Cuánto historial hay detrás de la previsión: ataques y defensas de liga y de guerras normales de los jugadores
+    de esta liga, y cuántos de ellos tienen historial conocido."""
+    tags = {m["tag"] for c in L["clans"] for m in c["roster"]}
+    ours = {m["tag"] for c in L["clans"] if c["tag"] == L["us"] for m in c["roster"]}
+    rows = (data or {}).get("rows") or []
+    out = {"atk_cwl": 0, "atk_war": 0, "def_cwl": 0, "def_war": 0, "rows": len(rows), "players": len(tags), "ours": len(ours)}
+    seen = set()
+    for r in rows:
+        k = "cwl" if r["cwl"] else "war"
+        if r["a"] in tags:
+            out["atk_" + k] += 1
+            seen.add(r["a"])
+        if r["d"] in tags:
+            out["def_" + k] += 1
+            seen.add(r["d"])
+    first = min((r["end"] for r in rows if r["a"] in tags or r["d"] in tags), default=None)
+    out.update(known=len(seen), known_ours=len(seen & ours), since=first)
+    return out
+
+
+def forecast(days, ranks, zones, table, tag):
+    """Lo general: % de victoria, victorias esperadas y puesto más probable."""
+    left = [d for d in days if d["state"] != "warEnded"]
+    won = sum(1 for d in days if d["state"] == "warEnded" and d["result"] == "win")
+    n = len(ranks)
+    top = max(range(n), key=lambda i: ranks[i]) if ranks else 0
+    me = next((x for x in table if x["tag"] == tag), {})
+    return {"win_avg": round(statistics.mean(d["win"] for d in left), 4) if left else None, "win_season": round(statistics.mean(d["win"] for d in days), 4) if days else None,
+            "wins": won, "wins_exp": round(won + sum(d["win"] for d in left), 1), "games": len(days), "left": len(left),
+            "rank": top + 1, "rank_prob": round(ranks[top], 4) if ranks else None, "rank_mean": round(sum((i + 1) * v for i, v in enumerate(ranks)), 2) if ranks else None,
+            "rank_now": me.get("rank") if me.get("played") else None, "stars_mean": me.get("mean"), "stars_lo": me.get("lo"), "stars_hi": me.get("hi"),
+            "first": round(ranks[0], 4) if ranks else None,
+            "promote": round(sum(ranks[:zones["promote"]]), 4) if zones.get("promote") else None,
+            "demote": round(sum(ranks[n - zones["demote"]:]), 4) if zones.get("demote") else None}
 
 
 def _game_of(L, g):

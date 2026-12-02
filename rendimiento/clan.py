@@ -48,6 +48,11 @@ VILLAGE_DAYS, HISTORY_DAYS = 3, 6     # cada cuánto se renueva lo que se sabe d
 INTEL_SECONDS = 120   # tiempo máximo por recogida para renovarlo
 PRED_SECONDS = 45     # tiempo máximo por recogida para predecir guerras pendientes; el resto, en la siguiente
 LIVE_SECONDS = 45     # una guerra en juego se pide a la API como mucho una vez en este tiempo
+MEMBERS_S = 600       # la lista de miembros se pide a la API como mucho una vez en este tiempo al abrir Admin o Ligas
+VISIT_S = 600         # al entrar en Ligas se recalcula la previsión si la última tiene más de esto (cada recálculo gasta cuota)
+VISIT_OFF_S = 3600    # sin liga en juego, se mira si ha empezado como mucho una vez en este tiempo
+VISIT_INTEL_S = 90    # tiempo para bajar aldeas e historial (ligas y guerras normales) en un recálculo por visita; lo que
+                      # no dé tiempo sigue en la siguiente visita, primero los que faltan
 DAILY_HOUR, DAILY_MINUTE = 11, 1
 MAX_CLANS = 12        # cada clan gasta una recogida diaria de API y de almacén
 
@@ -57,11 +62,11 @@ KPIS = [
     {"id": "dano_liga", "name": "% medio en liga", "unit": "%", "weight": 25, "floor": 60, "target": 100,
      "help": "Destrucción media de sus ataques de liga: la destrucción acumulada desempata la clasificación"},
     {"id": "estrellas", "name": "Estrellas por ataque", "unit": "★", "weight": 20, "floor": 1, "target": 2.6,
-     "help": "Media por ataque disponible: un ataque sin usar cuenta 0"},
+     "help": "Media por ataque exigido: un ataque sin usar cuenta 0. En guerra normal se exige uno (si hace dos, cuentan los dos) y ninguno si su espejo y las de abajo ya tenían pleno"},
     {"id": "dano_efectivo", "name": "Daño efectivo", "unit": "%", "weight": 15, "floor": 50, "target": 95,
-     "help": "Destrucción media por ataque disponible: un ataque sin usar cuenta 0 %"},
+     "help": "Destrucción media por ataque exigido: un ataque sin usar cuenta 0 %. En guerra normal basta con uno"},
     {"id": "participacion", "name": "Participación", "unit": "%", "weight": 15, "floor": 50, "target": 100,
-     "help": "Ataques usados de los disponibles"},
+     "help": "Ataques usados de los exigidos: en liga el suyo; en guerra normal basta con uno, y no cuenta si su espejo y todas las de abajo ya tenían pleno"},
     {"id": "dano", "name": "Daño medio", "unit": "%", "weight": 5, "floor": 50, "target": 95,
      "help": "Destrucción media de los ataques que usó, en liga y normales"},
     {"id": "triples", "name": "Triples", "unit": "%", "weight": 5, "floor": 10, "target": 70,
@@ -71,7 +76,7 @@ KPIS = [
     {"id": "defensa", "name": "Estrellas otorgadas al rival", "unit": "★", "weight": 5, "floor": 3, "target": 0,
      "help": "Estrellas que le sacan por guerra jugada; si nadie le ataca cuenta 0. Lo mejor es 0 y lo peor 3 por guerra"},
     {"id": "constancia", "name": "Guerras completas", "unit": "%", "weight": 5, "floor": 40, "target": 100,
-     "help": "Guerras en las que usó todos sus ataques"},
+     "help": "Guerras en las que hizo lo exigido: en guerra normal, al menos un ataque (o nada, si ya no quedaba nada con sentido que atacar)"},
 ]
 LEVELS = [(85, "Élite", "elite"), (70, "Sólido", "solido"), (50, "Irregular", "irregular"), (0, "En riesgo", "riesgo")]
 
@@ -238,8 +243,8 @@ STALLED_S = 150           # sin noticias en este tiempo, el trabajo se dio por m
 
 
 class Progress:
-    def __init__(self, source, quiet=False, first="recoger"):
-        self.source, self.quiet, self.first, self.file = source, quiet, first, almacen.archivo()
+    def __init__(self, source, quiet=False, first="recoger", sparse=False):
+        self.source, self.quiet, self.first, self.file, self.sparse = source, quiet, first, almacen.archivo(), sparse
         self.names = list(STAGES)
         self.names = self.names[self.names.index(first):]
         self.start = STAGES[first][0]
@@ -255,7 +260,7 @@ class Progress:
             raw = a + (b - a) * max(0.0, min(1.0, frac))
             self.pct = max(self.pct, int(100 * (raw - self.start) / (100 - self.start)))    # la barra nunca retrocede
             changed, self.stage = stage != self.stage, stage
-            if changed or time.time() - self.last >= self.gap:
+            if (changed and not self.sparse) or time.time() - self.last >= (60 if self.sparse else self.gap):
                 self.last = time.time()
                 self._send(True, detail)
 
@@ -579,30 +584,8 @@ def sync(light=False, source="panel"):
             for kind, w in wars:
                 store_clan_war(c, w, tag, kind)
             store_seasons(c, tag, seasons)
-            since = int(time.time()) - ROSTER_DAYS * 86400
-            before = {r["tag"]: r["name"] for r in c.execute("SELECT tag, name FROM players WHERE roster=1")}
-            had_official = meta_get(c, "official_ts")
-            if listed:
-                roster = [m["tag"] for m in listed]
-                for m in listed:
-                    c.execute("""INSERT INTO players(tag,name,th) VALUES(?,?,?)
-                                 ON CONFLICT(tag) DO UPDATE SET name=excluded.name, th=COALESCE(excluded.th, th)""",
-                              (m["tag"], m.get("name"), m.get("townHallLevel")))
-                meta_set(c, "official_ts", int(time.time()))
-            elif had_official:             # la oficial ha fallado: mejor la última lista buena que deducirla
-                roster = list(before)
-            else:
-                roster = [r["player"] for r in c.execute("SELECT DISTINCT player FROM plays WHERE clan_tag=? AND end_ts>=?", (tag, since))]
-            # la primera lista oficial sólo fija el punto de partida: no son altas de verdad
-            if before and (had_official or not listed):
-                names = {r["tag"]: r["name"] for r in c.execute("SELECT tag, name FROM players")}
-                now_ = int(time.time())
-                c.executemany("INSERT INTO moves VALUES(?,?,?,'join')", [(now_, t, names.get(t)) for t in roster if t not in before])
-                if listed:
-                    c.executemany("INSERT INTO moves VALUES(?,?,?,'leave')", [(now_, t, n) for t, n in before.items() if t not in roster])
-            c.execute("UPDATE players SET roster=0")
-            for t in roster:
-                c.execute("INSERT INTO players(tag,roster) VALUES(?,1) ON CONFLICT(tag) DO UPDATE SET roster=1", (t,))
+            roster = apply_roster(c, tag, listed)
+        official_now = {m["tag"] for m in listed or []}
 
         count = [0]
 
@@ -632,11 +615,10 @@ def sync(light=False, source="panel"):
                     store_history(c, d["tag"], *modelo.rows_from_history(d["tag"], d["wars"]), now)
                 for w in d.get("wars", []):
                     store_player_war(c, d["tag"], w)
-                    me = w.get("player") or {}
-                    c.execute("UPDATE players SET name=COALESCE(?,name) WHERE tag=?", (me.get("name"), d["tag"]))
-                if d.get("wars"):
-                    newest = max(d["wars"], key=lambda w: api_ts(w.get("endTime")))
-                    c.execute("UPDATE players SET th=? WHERE tag=?", ((newest.get("player") or {}).get("townhallLevel"), d["tag"]))
+                # nombre y TH: manda la lista oficial (lo de ahora); sin ella, la guerra más reciente, nunca la última que se recorra
+                if d.get("wars") and not (listed and d["tag"] in official_now):
+                    me = max(d["wars"], key=lambda w: api_ts(w.get("endTime"))).get("player") or {}
+                    c.execute("UPDATE players SET name=COALESCE(?,name), th=COALESCE(?,th) WHERE tag=?", (me.get("name"), me.get("townhallLevel"), d["tag"]))
                 store_player_seasons(c, d["tag"], d.get("seasons", []))
             meta_set(c, "light_ts", now)
             if not light:
@@ -668,6 +650,72 @@ def sync(light=False, source="panel"):
         lock.release()
 
 
+def apply_roster(c, tag, listed):
+    """Fija quién está en el clan: la lista oficial si la hay; si no, la última buena o quien jugó con el clan."""
+    since = int(time.time()) - ROSTER_DAYS * 86400
+    before = {r["tag"]: r["name"] for r in c.execute("SELECT tag, name FROM players WHERE roster=1")}
+    had_official = meta_get(c, "official_ts")
+    if listed:
+        roster = [m["tag"] for m in listed]
+        for m in listed:
+            c.execute("""INSERT INTO players(tag,name,th) VALUES(?,?,?)
+                         ON CONFLICT(tag) DO UPDATE SET name=COALESCE(excluded.name, name), th=COALESCE(excluded.th, th)""",
+                      (m["tag"], m.get("name"), m.get("townHallLevel")))
+        meta_set(c, "official_ts", int(time.time()))
+    elif had_official:             # la oficial ha fallado: mejor la última lista buena que deducirla
+        roster = list(before)
+    else:
+        roster = [r["player"] for r in c.execute("SELECT DISTINCT player FROM plays WHERE clan_tag=? AND end_ts>=?", (tag, since))]
+    # la primera lista oficial sólo fija el punto de partida: no son altas de verdad
+    if before and (had_official or not listed):
+        names = {r["tag"]: r["name"] for r in c.execute("SELECT tag, name FROM players")}
+        now_ = int(time.time())
+        c.executemany("INSERT INTO moves VALUES(?,?,?,'join')", [(now_, t, names.get(t)) for t in roster if t not in before])
+        if listed:
+            c.executemany("INSERT INTO moves VALUES(?,?,?,'leave')", [(now_, t, n) for t, n in before.items() if t not in roster])
+    c.execute("UPDATE players SET roster=0")
+    for t in roster:
+        c.execute("INSERT INTO players(tag,roster) VALUES(?,1) ON CONFLICT(tag) DO UPDATE SET roster=1", (t,))
+    return roster
+
+
+def members_refresh():
+    """Al abrir Admin o Ligas: la lista de miembros al día (una consulta a la API oficial, como mucho cada MEMBERS_S).
+    Solo se publica si alguien ha entrado o salido. Sus guerras e historial llegan con la siguiente recogida."""
+    tag = settings().get("clan_tag")
+    if not tag or not api_key():
+        return {"changed": False, "reason": "sin clave"}
+    if progress_state().get("active"):
+        return {"changed": False, "reason": "en marcha"}
+    c = db()
+    try:
+        if time.time() - (meta_get(c, "members_ts") or 0) < MEMBERS_S:
+            return {"changed": False, "reason": "reciente"}
+        lock = running()
+        if not lock.acquire(blocking=False):
+            return {"changed": False, "reason": "en marcha"}
+        try:
+            listed = official(f"/clans/{enc(tag)}").get("memberList") or []
+            known = {r["tag"]: (r["name"], r["th"]) for r in c.execute("SELECT tag, name, th FROM players WHERE roster=1")}
+            changed = bool(listed) and ({m["tag"] for m in listed} != set(known)
+                                        or any(known.get(m["tag"]) != (m.get("name"), m.get("townHallLevel")) for m in listed))
+            with c:
+                meta_set(c, "members_ts", int(time.time()))
+                if changed:
+                    apply_roster(c, tag, listed)
+                    meta_set(c, "stamp", int(time.time()))
+            c.close()
+            c = None
+            if changed:          # sin cambios no se sube nada: cada subida gasta cuota del almacén
+                almacen.publicar_db()
+            return {"changed": changed, "members": len(listed)}
+        finally:
+            lock.release()
+    finally:
+        if c is not None:
+            c.close()
+
+
 def start_sync(light=False, source="panel"):
     def run():
         try:
@@ -678,6 +726,57 @@ def start_sync(light=False, source="panel"):
         run()                    # en la nube un hilo moriría con la petición
     else:                        # el hilo nuevo debe seguir con el clan de esta petición
         threading.Thread(target=contextvars.copy_context().run, args=(run,), daemon=True).start()
+
+
+def visit_refresh():
+    """Al entrar alguien en Ligas: baja el grupo de liga y la guerra en curso y recalcula la previsión. Solo si la
+    última es vieja y no hay otro cálculo en marcha (también en otra instancia), para no gastar cuota en cada visita."""
+    s = settings()
+    tag = s.get("clan_tag")
+    if not tag or not api_key():
+        return {"started": False, "reason": "sin clave"}
+    p = progress_state()
+    if p.get("active"):
+        return {"started": False, "reason": "en marcha"}
+    c = db()
+    try:
+        last = max(meta_get(c, f"visit_ts:{tag}") or 0, (meta_get(c, f"liga:{tag}") or {}).get("ts") or 0, (p.get("updated") or 0) if p.get("ok") is not False else 0)
+        wait = VISIT_OFF_S if meta_get(c, f"liga_off:{tag}", False) else VISIT_S
+        if time.time() - last < wait:
+            return {"started": False, "reason": "reciente", "next": int(last + wait)}
+    finally:
+        c.close()
+    lock = running()
+    if not lock.acquire(blocking=False):
+        return {"started": False, "reason": "en marcha"}
+    P = Progress("visita", first="grupo", sparse=True)
+    ok, err, c = False, None, None
+    try:
+        P._send(True)
+        c = db()
+        with c:
+            meta_set(c, f"visit_ts:{tag}", int(time.time()))
+        league = (meta_get(c, f"liga:{tag}") or {}).get("league") or (meta_get(c, f"liga_data:{tag}") or {}).get("league")
+        if not league:
+            try:
+                league = (official(f"/clans/{enc(tag)}").get("warLeague") or {}).get("name")
+            except RuntimeError:
+                league = None
+        refresh_league(c, tag, league, P, VISIT_INTEL_S)
+        refresh_battles(c, tag, P)
+        with c:
+            meta_set(c, "stamp", int(time.time()))      # las webs abiertas ven que hay datos nuevos
+        ok = True
+    except Exception as e:      # noqa: BLE001
+        err = str(e)
+    finally:
+        P("publicar")
+        if c is not None:
+            c.close()
+            almacen.publicar_db()
+        P.finish(ok, err)
+        lock.release()
+    return {"started": True, "ok": ok, "error": err}
 
 
 def daily(retries=3, wait=300):
@@ -749,13 +848,13 @@ def store_history(c, tag, rows, usage, now):
     c.execute("INSERT OR REPLACE INTO intel VALUES(?,?)", (tag, now))
 
 
-def refresh_intel(c, tags, progress=None):
+def refresh_intel(c, tags, progress=None, seconds=INTEL_SECONDS):
     """Aldeas e historial de los jugadores de una liga o una guerra, propios y rivales. Cambian despacio: se piden sólo si
     están viejos, primero los que más lo necesitan y con tiempo limitado; lo que no dé tiempo llega en la siguiente recogida."""
     now = int(time.time())
     last_v = {r["tag"]: r["ts"] for r in c.execute("SELECT tag, ts FROM village")}
     last_h = {r["tag"]: r["ts"] for r in c.execute("SELECT tag, ts FROM intel")}
-    stop = time.time() + INTEL_SECONDS
+    stop = time.time() + seconds
     on = progress or (lambda *a, **k: None)
     count = [0]
 
@@ -788,7 +887,7 @@ def refresh_intel(c, tags, progress=None):
     on("aldeas")
     with ThreadPoolExecutor(6) as ex:
         villages = [x for x in ex.map(village, old_v) if x]
-    with ThreadPoolExecutor(4) as ex:
+    with ThreadPoolExecutor(6) as ex:
         hist = [x for x in ex.map(history, old_h) if x]
     with c:
         c.executemany("INSERT OR REPLACE INTO village VALUES(?,?,?)", [(t, now, json.dumps(v, ensure_ascii=False)) for t, v in villages])
@@ -825,14 +924,14 @@ def build_league(c, tag, L, progress=None):
     return view
 
 
-def refresh_league(c, tag, league, progress=None):
+def refresh_league(c, tag, league, progress=None, intel_s=INTEL_SECONDS):
     """Nunca tumba la recogida: si la liga falla, sigue lo demás y la pestaña avisa de que no está al día."""
     if not api_key():
         return
     try:
         L = fetch_league(c, tag, league, progress)
         if L is not None:
-            refresh_intel(c, [m["tag"] for x in L["clans"] for m in x["roster"]], progress)
+            refresh_intel(c, [m["tag"] for x in L["clans"] for m in x["roster"]], progress, intel_s)
         with c:
             meta_set(c, f"liga_off:{tag}", L is None)
             if L is not None:
@@ -1114,6 +1213,42 @@ def latest_season_ts(c, tag):
         return None
 
 
+DUP_S = 86400          # dos guerras contra el mismo rival con menos de esto entre sus finales son la misma guerra
+
+
+def war_quality(c):
+    """Guerras guardadas que no son fiables. `dup`: copia repetida de una guerra (la de menos ataques, p. ej. cerrada con
+    la foto de la preparación). `partial`: sus ataques guardados no explican las estrellas que hizo el clan, así que
+    faltan ataques: no se puede saber quién no atacó."""
+    wars = [dict(r) for r in c.execute("SELECT end_ts, clan_tag, opponent_tag, opponent, stars FROM wars")]
+    best = {}
+    for r in c.execute("""SELECT p.clan_tag, p.end_ts, COALESCE(h.enemy_pos, h.enemy) e, MAX(h.stars) s, COUNT(*) n FROM hits h
+                          JOIN plays p ON p.player=h.player AND p.end_ts=h.end_ts WHERE h.side='attack' GROUP BY p.clan_tag, p.end_ts, e"""):
+        k = (r["clan_tag"], r["end_ts"])
+        got, n = best.get(k, (0, 0))
+        best[k] = (got + (r["s"] or 0), n + r["n"])
+    dup, partial = set(), set()
+    by_rival = {}
+    for w in wars:
+        by_rival.setdefault((w["clan_tag"], w["opponent_tag"] or w["opponent"]), []).append(w)
+    for ws in by_rival.values():
+        ws.sort(key=lambda w: w["end_ts"])
+        group = []
+        for w in ws + [None]:
+            if w and group and w["end_ts"] - group[-1]["end_ts"] < DUP_S:
+                group.append(w)
+                continue
+            if len(group) > 1:
+                keep = max(group, key=lambda x: (best.get((x["clan_tag"], x["end_ts"]), (0, 0))[1], x["end_ts"]))
+                dup.update((x["clan_tag"], x["end_ts"]) for x in group if x is not keep)
+            group = [w] if w else []
+    for w in wars:
+        k = (w["clan_tag"], w["end_ts"])
+        if k not in dup and (w["stars"] or 0) > best.get(k, (0, 0))[0]:
+            partial.add(k)
+    return dup, partial
+
+
 def load_plays(c, tag, kind="all", days=0, scope="clan", player=None):
     """Participaciones con sus ataques y defensas, de la más antigua a la más reciente."""
     where, args = ["1=1"], []
@@ -1140,7 +1275,37 @@ def load_plays(c, tag, kind="all", days=0, scope="clan", player=None):
         p = plays.get((r["player"], r["end_ts"]))
         if p:
             p["attacks" if r["side"] == "attack" else "defenses"].append(dict(r))
+    dup, partial = war_quality(c)
+    plays = {k: p for k, p in plays.items() if (p["clan_tag"], p["end_ts"]) not in dup}
+    for p in plays.values():
+        p["partial"] = (p["clan_tag"], p["end_ts"]) in partial
+    set_need(c, plays.values())
     return list(plays.values())
+
+
+def set_need(c, plays):
+    """Ataques que se le exigen a cada uno (`need`). En liga, el suyo. En guerra normal basta con uno: el segundo es
+    un extra, y si hace los dos cuentan los dos. Quien no ataca en una normal no falla si su espejo y todas las aldeas
+    por debajo ya tenían pleno de otro: no le quedaba nada con sentido que atacar."""
+    idle = [p for p in plays if p["kind"] == "war" and not p["attacks"]]
+    tripled = {}
+    if idle:
+        keys = {(p["clan_tag"], p["end_ts"]) for p in idle}
+        for ct, end in keys:
+            tripled[(ct, end)] = {r["enemy_pos"] for r in c.execute(
+                "SELECT h.enemy_pos FROM hits h JOIN plays p ON p.player=h.player AND p.end_ts=h.end_ts "
+                "WHERE p.clan_tag=? AND p.end_ts=? AND h.side='attack' AND h.stars=3", (ct, end))}
+    for p in plays:
+        if p.get("partial"):              # faltan ataques en lo guardado: no se puede decir que no atacó
+            p["need"] = len(p["attacks"])
+        elif p["kind"] != "war":
+            p["need"] = p["per"]
+        elif p["attacks"]:
+            p["need"] = len(p["attacks"])
+        else:
+            done = tripled.get((p["clan_tag"], p["end_ts"]), set())
+            p["need"] = 0 if p["pos"] and p["size"] and all(x in done for x in range(p["pos"], p["size"] + 1)) else 1
+            p["excused"] = p["need"] == 0
 
 
 def mean(vals):
@@ -1164,7 +1329,7 @@ def defense_plays(plays):
 
 
 def kpi_values(plays):
-    avail = sum(p["per"] for p in plays)
+    avail = sum(p.get("need", p["per"]) for p in plays)
     atk = [a for p in plays for a in p["attacks"]]
     guarded = defense_plays(plays)
     harder = [a["stars"] for p in plays for a in p["attacks"] if a["enemy_th"] and p["th"] and a["enemy_th"] >= p["th"]]
@@ -1177,7 +1342,7 @@ def kpi_values(plays):
             "dano": mean([a["pct"] for a in atk]),
             "exigencia": mean(harder),
             "defensa": mean([stars_given(p) for p in guarded]),
-            "constancia": 100 * sum(len(p["attacks"]) >= p["per"] for p in plays) / len(plays) if plays else None}
+            "constancia": 100 * sum(len(p["attacks"]) >= p.get("need", p["per"]) for p in plays) / len(plays) if plays else None}
 
 
 def kpi_scores(values):
@@ -1213,7 +1378,7 @@ def scorecard(plays):
     v = kpi_values(plays)
     scores, index = kpi_scores(v)
     atk = [a for p in plays for a in p["attacks"]]
-    avail = sum(p["per"] for p in plays)
+    avail = sum(p.get("need", p["per"]) for p in plays)
     liga = league_pcts(plays)
     guarded = defense_plays(plays)
     return {"values": {k: (round(x, 2) if x is not None else None) for k, x in v.items()}, "scores": scores, "index": index,
@@ -1490,8 +1655,8 @@ def overview(kind="all", days=0):
         last = c.execute("SELECT * FROM wars WHERE clan_tag=? ORDER BY end_ts DESC LIMIT 1", (tag,)).fetchone()
         missed = []
         if last:
-            missed = [{"tag": p["player"], "name": names[p["player"]]["name"], "missed": p["per"] - len(p["attacks"])}
-                      for p in load_plays(c, tag) if p["end_ts"] == last["end_ts"] and len(p["attacks"]) < p["per"] and p["player"] in names]
+            missed = [{"tag": p["player"], "name": names[p["player"]]["name"], "missed": p["need"] - len(p["attacks"])}
+                      for p in load_plays(c, tag) if p["end_ts"] == last["end_ts"] and len(p["attacks"]) < p["need"] and p["player"] in names]
         return {**out, "clan": clan_head(c, tag), "players": players, "owners": owners, "groups": groups, "summary": scorecard(plays), "wars": wars,
                 "wars_won": sum(w["result"] == "win" for w in wars), "split": {"cwl": war_record(all_cwl), "war": war_record(all_war), "cur": war_record(cur)},
                 "last_war": dict(last) if last else None, "last_missed": missed, "season_rounds": season_rounds,
@@ -1584,9 +1749,17 @@ def leagues_view():
             by_month.setdefault(month_of(p["end_ts"]), []).append(p)
         return {**out, "clan": clan_head(c, tag), "seasons": seasons, "matrix": table, "rounds": detail["wars"], "heat": detail["heat"],
                 "owners": {m: owner_rows(c, groups, v) for m, v in by_month.items()}, "owner_names": detail["owner_names"],
-                "live": live_rounds(members_state(c, tag)), "pred": detail["pred"], "battle": detail["battle"]}
+                "live": live_rounds(members_state(c, tag)), "pred": detail["pred"], "battle": detail["battle"], "forecast": league_forecast(c, tag)}
     finally:
         c.close()
+
+
+def league_forecast(c, tag):
+    """Lo que pinta el visor de la liga: % por día, lo esperado de cada cuenta, % general y puesto previsto."""
+    v = meta_get(c, f"liga:{tag}")
+    if not v or "days" not in v:
+        return None
+    return {k: v.get(k) for k in ("state", "season", "league", "rounds_total", "rounds_done", "us_name", "zones", "ranks", "days", "forecast", "cover", "ts")} | {"off": meta_get(c, f"liga_off:{tag}", False), "error": meta_get(c, f"liga_error:{tag}")}
 
 
 def month_of(ts):

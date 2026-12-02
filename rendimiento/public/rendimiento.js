@@ -72,7 +72,7 @@ const DESC = {
   ecalc: ['Las fórmulas que hay detrás de cada cifra y hasta qué punto fiarse de ellas.'],
   aliga: ['Cuántos clanes suben y bajan en tu liga, y qué cuentas no van a atacar. Al guardar se recalculan los escenarios.'],
   ranking: ['Ordenado por índice. Cambia entre jugadores y cuentas con «Ver por». Pulsa una fila para ver sus cuentas y cómo le va en liga y en normales.'],
-  grupos: ['Arrastra las cuentas para decir de quién es cada una. El jugador recibe la media de sus cuentas y cada cuenta sigue teniendo sus propios KPIs. Se guarda solo.'],
+  grupos: ['Junta las cuentas de cada jugador: arrástralas o usa «Mover a…». La ★ marca su cuenta principal. El jugador recibe la media de sus cuentas y cada cuenta sigue teniendo sus propios KPIs. Se guarda solo.'],
   aclan: ['Los clanes que sigue la web: cada uno sale como pestaña arriba, con sus datos aparte. Al añadir uno se recogen sus datos; si quitas uno, su histórico se conserva por si vuelve.'],
   arec: ['Cuándo se recogieron los datos por última vez y si hubo errores.'],
   aapi: ['Clave gratuita de Supercell para ver la lista exacta de miembros. Nunca se muestra aquí.'],
@@ -266,41 +266,129 @@ function ownerTable(rows, none, liga) {
     ${rows.map(p => `<tr><td><div class="d-flex align-items-center gap-2">${avatar(p)}<div><a class="player-name" href="${link(p)}">${esc(p.name)}</a>${p.grouped ? `<div class="small text-secondary">${plural(p.accounts.length, 'cuenta', 'cuentas')} · media</div>` : ''}</div></div></td>${cells(p)}</tr>
       ${p.grouped ? p.accounts.map(a => `<tr class="sub-row"><td><a class="player-name fw-normal" href="${hash(a.tag)}">${esc(a.name)}</a></td>${cells(a)}</tr>`).join('') : ''}`).join('') || `<tr><td colspan="${liga ? 10 : 9}">${empty(none)}</td></tr>`}</tbody></table></div>`;
 }
-// Tablero jugador → cuentas. Cada arrastre se guarda: cuentas entre jugadores, orden dentro de cada uno y orden de los jugadores.
-function chip(a, groups) {
-  const move = `<select class="form-select form-select-sm own-move d-md-none" aria-label="Mover ${esc(a.name)} a otro jugador"><option value="" selected disabled>Mover a…</option>${groups.map(g => `<option value="${esc(g.id)}">${esc(g.name)}</option>`).join('')}<option value="__suelta">Sin agrupar</option><option value="__nuevo">Jugador nuevo</option></select>`;
-  return `<div class="own-chip" data-tag="${esc(a.tag)}" title="Arrastra para mover">${avatar(a)}<span class="own-name"><b>${esc(a.name)}</b><span class="small text-secondary">TH${a.th ?? '?'}</span></span><span class="ms-auto fw-bold" title="Índice de la cuenta">${a.index ?? '–'}</span>${move}</div>`;
+// Tablero jugador → cuentas. Se edita en local y se guarda solo en segundo plano (agrupando cambios seguidos), sin
+// recargar la página: así se pueden mover varias cuentas seguidas sin esperas ni errores.
+const B = {groups: null, q: '', status: 'ok', err: '', timer: null, busy: false, again: false, hidden: new Set(JSON.parse(localStorage.getItem('sugOcultas') || '[]'))};
+const bNorm = n => String(n || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]/g, '');
+const bBase = n => bNorm(n).replace(/\d+$/, '');
+function bFrom(d) {
+  const by = new Set(d.players.map(p => p.tag)), fresh = (B.groups || []).filter(g => g.fresh && !g.accounts.length);   // los recién creados aún vacíos se quedan
+  B.groups = d.groups.map(g => ({id: g.id, name: g.name, accounts: g.accounts.filter(t => by.has(t))})).filter(g => g.accounts.length).concat(fresh);
 }
-function ownerBoard(d) {
-  const by = Object.fromEntries(d.players.map(p => [p.tag, p])), inGroup = new Set(d.groups.flatMap(g => g.accounts));
-  const owner = Object.fromEntries(d.owners.map(o => [o.id, o])), pool = d.players.filter(p => !inGroup.has(p.tag)).sort((a, b) => a.name.localeCompare(b.name));
-  const groups = d.groups.filter(g => g.accounts.some(t => by[t]));
-  return `<div class="card-body"><div class="row g-3">
+function bGroupOf(tag) { return B.groups.find(g => g.accounts.includes(tag)); }
+function bNewId() { return 'n' + Math.random().toString(36).slice(2, 10); }
+// cuentas con nombres casi iguales (envy y envy2.0, _LOCO3366_ y _LOCO3366_2…) que aún no están en el mismo jugador
+function bSuggest(d) {
+  const ps = d.players, out = [];
+  for (let i = 0; i < ps.length; i++) for (let j = i + 1; j < ps.length; j++) {
+    const a = ps[i], b = ps[j], na = bBase(a.name), nb = bBase(b.name);
+    if (na.length < 4 || nb.length < 4) continue;
+    if (!(na === nb || (na.length >= 5 && nb.includes(na)) || (nb.length >= 5 && na.includes(nb)))) continue;
+    const ga = bGroupOf(a.tag), gb = bGroupOf(b.tag);
+    if (ga && ga === gb) continue;
+    if (ga && gb) continue;                 // los dos ya son de jugadores distintos: eso lo decide quien administra
+    const key = [a.tag, b.tag].sort().join('|');
+    if (!B.hidden.has(key)) out.push({a, b, g: ga || gb, key});
+  }
+  return out.slice(0, 6);
+}
+function bChip(a, g, first) {
+  const opts = B.groups.filter(x => x !== g).map(x => `<option value="${esc(x.id)}">${esc(x.name)}</option>`).join('');
+  return `<div class="own-chip" data-tag="${esc(a.tag)}">${avatar(a)}<span class="own-name"><b>${esc(a.name)}</b><span class="small text-secondary">TH${a.th ?? '?'}</span></span>
+    <span class="ms-auto fw-bold own-ix" title="Índice de la cuenta">${a.index ?? '–'}</span>
+    ${g ? `<button type="button" class="btn btn-icon btn-sm btn-ghost-secondary own-main ${first ? 'on' : ''}" data-main="${esc(a.tag)}" title="${first ? 'Cuenta principal' : 'Hacer principal (sale la primera y da nombre al jugador si no tiene)'}" aria-label="Hacer principal ${esc(a.name)}"><i class="ti ${first ? 'ti-star-filled' : 'ti-star'}"></i></button>` : ''}
+    <select class="form-select form-select-sm own-move" data-move="${esc(a.tag)}" aria-label="Mover ${esc(a.name)}"><option value="" selected disabled>Mover a…</option>${opts}${g ? '<option value="__suelta">Sin agrupar</option>' : ''}<option value="__nuevo">Jugador nuevo</option></select></div>`;
+}
+function bBoard(d) {
+  if (!B.groups || (B.status === 'ok' && !B.timer && !B.busy)) bFrom(d);
+  const by = Object.fromEntries(d.players.map(p => [p.tag, p])), owner = Object.fromEntries(d.owners.map(o => [o.id, o]));
+  const q = bNorm(B.q), hit = a => !q || bNorm(a.name).includes(q) || bNorm(a.tag).includes(q);
+  const inGroup = new Set(B.groups.flatMap(g => g.accounts));
+  const pool = d.players.filter(p => !inGroup.has(p.tag) && hit(p)).sort((a, b) => a.name.localeCompare(b.name));
+  const groups = B.groups.filter(g => !q || bNorm(g.name).includes(q) || g.accounts.some(t => by[t] && hit(by[t])));
+  const sug = bSuggest(d);
+  const status = {ok: '<i class="ti ti-circle-check text-green me-1"></i>Guardado', wait: '<i class="ti ti-pencil me-1"></i>Cambios sin guardar…', busy: '<i class="ti ti-refresh spin me-1"></i>Guardando…',
+    err: `<i class="ti ti-alert-triangle text-red me-1"></i>No se ha guardado: ${esc(B.err)} <button type="button" class="btn btn-sm btn-ghost-danger ms-1" data-retry>Reintentar</button>`}[B.status];
+  return `<div class="card-body">
+    <div class="d-flex flex-wrap align-items-center gap-2 mb-3">
+      <div class="input-icon flex-fill" style="max-width:22rem"><span class="input-icon-addon"><i class="ti ti-search"></i></span><input type="search" class="form-control form-control-sm" id="ownSearch" placeholder="Buscar cuenta o jugador" value="${esc(B.q)}" aria-label="Buscar cuenta o jugador"></div>
+      <button type="button" class="btn btn-sm btn-primary" data-newgroup><i class="ti ti-user-plus me-1"></i>Nuevo jugador</button>
+      <span class="small text-secondary ms-auto" id="ownStatus" aria-live="polite">${status}</span></div>
+    ${sug.length ? `<div class="own-sug mb-3"><div class="small fw-bold mb-1"><i class="ti ti-bulb me-1"></i>¿Son del mismo jugador?</div>${sug.map(s => `<div class="own-sug-r"><span class="text-truncate"><b>${esc(s.a.name)}</b> <small class="text-secondary">TH${s.a.th ?? '?'}</small> y <b>${esc(s.b.name)}</b> <small class="text-secondary">TH${s.b.th ?? '?'}</small>${s.g ? ` <small class="text-secondary">→ con ${esc(s.g.name)}</small>` : ''}</span>
+      <button type="button" class="btn btn-sm btn-ghost-primary" data-sug="${esc(s.key)}">Juntar</button><button type="button" class="btn btn-sm btn-ghost-secondary" data-sugno="${esc(s.key)}" title="No son del mismo jugador">No</button></div>`).join('')}</div>` : ''}
+    <div class="row g-3">
     <div class="col-lg-4"><div class="own-card own-pool"><div class="own-head"><i class="ti ti-inbox text-secondary"></i><b>Cuentas sin agrupar</b><span class="badge bg-secondary-lt ms-auto">${pool.length}</span></div>
-      <div class="small text-secondary px-2 pb-1">Cuentan como un jugador de una sola cuenta. Los miembros nuevos aparecen aquí.</div><div class="own-list" data-group="">${pool.map(a => chip(a, groups)).join('')}</div></div></div>
-    <div class="col-lg-8"><div class="own-groups" id="ownGroups">${groups.map(g => { const o = owner[g.id];
+      <div class="small text-secondary px-2 pb-1">Cuentan como un jugador de una sola cuenta. Los miembros nuevos aparecen aquí.</div><div class="own-list" data-group="">${pool.map(a => bChip(a, null)).join('') || '<div class="own-hint">Ninguna</div>'}</div></div></div>
+    <div class="col-lg-8"><div class="own-groups" id="ownGroups">${groups.map(g => { const o = owner[g.id], accs = g.accounts.filter(t => by[t]);
+      const merge = B.groups.filter(x => x !== g).map(x => `<option value="${esc(x.id)}">${esc(x.name)}</option>`).join('');
       return `<div class="own-card own-group" data-id="${esc(g.id)}"><div class="own-head"><i class="ti ti-grip-vertical own-handle" title="Arrastra para ordenar jugadores"></i>
-        <input class="form-control form-control-sm own-title" value="${esc(g.name)}" maxlength="30" aria-label="Nombre del jugador"><b class="own-index" title="Media de sus cuentas">${o?.index ?? '–'}</b>
-        <button class="btn btn-icon btn-sm btn-ghost-secondary" data-ungroup="${esc(g.id)}" title="Deshacer jugador" aria-label="Deshacer jugador ${esc(g.name)}"><i class="ti ti-x"></i></button></div>
-        <div class="own-list" data-group="${esc(g.id)}">${g.accounts.filter(t => by[t]).map(t => chip(by[t], groups.filter(x => x !== g))).join('')}</div></div>`; }).join('')}</div>
-      <div class="own-card own-new"><div class="own-list" data-new="1"><div class="own-hint"><i class="ti ti-user-plus me-1"></i><span class="d-none d-md-inline">Suelta aquí una cuenta para crear un jugador nuevo</span><span class="d-md-none">Usa «Mover a…» para crear un jugador nuevo</span></div></div></div></div>
+        <input class="form-control form-control-sm own-title" data-title="${esc(g.id)}" value="${esc(g.name)}" maxlength="30" aria-label="Nombre del jugador"><b class="own-index" title="Media de sus cuentas">${o?.index ?? '–'}</b>
+        <div class="dropdown"><button data-bs-auto-close="outside" class="btn btn-icon btn-sm btn-ghost-secondary" data-bs-toggle="dropdown" aria-expanded="false" title="Más opciones" aria-label="Opciones de ${esc(g.name)}"><i class="ti ti-dots-vertical"></i></button>
+          <div class="dropdown-menu dropdown-menu-end">${merge ? `<div class="px-3 py-1"><label class="small text-secondary d-block mb-1">Unir con otro jugador</label><select class="form-select form-select-sm" data-merge="${esc(g.id)}"><option value="" selected disabled>Elige…</option>${merge}</select></div><div class="dropdown-divider"></div>` : ''}
+            <button type="button" class="dropdown-item text-danger" data-ungroup="${esc(g.id)}"><i class="ti ti-users-minus me-2"></i>Deshacer jugador</button></div></div></div>
+        <div class="small text-secondary px-2">${plural(accs.length, 'cuenta', 'cuentas')}${accs.length ? ' · TH ' + accs.map(t => by[t].th ?? '?').join(', ') : ''}</div>
+        <div class="own-list" data-group="${esc(g.id)}">${accs.map((t, i) => bChip(by[t], g, i === 0)).join('') || '<div class="own-hint">Arrastra aquí sus cuentas o usa «Mover a…»</div>'}</div></div>`; }).join('')}</div>
+      <div class="own-card own-new mt-3"><div class="own-list" data-new="1"><div class="own-hint"><i class="ti ti-user-plus me-1"></i>Suelta aquí una cuenta para crear un jugador nuevo</div></div></div></div>
   </div></div>`;
 }
-function saveGroups(skip) {
-  const view = $('clanView'), groups = [...view.querySelectorAll('.own-group')].filter(g => g.dataset.id !== skip).map(g => ({id: g.dataset.id, name: g.querySelector('.own-title').value,
-    accounts: [...g.querySelectorAll('[data-tag]')].map(c => c.dataset.tag)}));
-  view.querySelectorAll('[data-new] [data-tag]').forEach(c => groups.push({name: c.querySelector('b').textContent, accounts: [c.dataset.tag]}));
-  return api('api/groups', {groups}).then(load).catch(err => { toast(esc(err.message), 'danger'); load(); });
+function bPaint() {
+  const box = document.getElementById('ownBoard'); if (!box || !S.data) return;
+  const focus = document.activeElement?.id === 'ownSearch', pos = focus ? document.activeElement.selectionStart : null;
+  box.innerHTML = bBoard(S.data); bWire();
+  if (focus) { const i = document.getElementById('ownSearch'); i.focus(); i.setSelectionRange(pos, pos); }
 }
-function wireBoard() {
-  const opts = {animation: 160, ghostClass: 'sortable-ghost', chosenClass: 'sortable-chosen', forceFallback: true, fallbackOnBody: true, filter: '.own-move', preventOnFilter: false, delay: 180, delayOnTouchOnly: true, touchStartThreshold: 5, onStart: () => { S.dragging = true; }, onEnd: e => { S.dragging = false; if (e.from !== e.to || e.oldIndex !== e.newIndex) saveGroups(); }};
-  $('clanView').querySelectorAll('.own-list').forEach(l => Sortable.create(l, {...opts, group: 'cuentas', draggable: '.own-chip', sort: !l.dataset.new && l.dataset.group !== ''}));
-  const box = document.getElementById('ownGroups'); if (box) Sortable.create(box, {...opts, handle: '.own-handle', draggable: '.own-group'});
-  $('clanView').querySelectorAll('.own-title').forEach(i => { i.onchange = () => saveGroups(); });
-  $('clanView').querySelectorAll('.own-move').forEach(s => { s.onchange = () => {
-    const dest = s.value === '__nuevo' ? '[data-new]' : s.value === '__suelta' ? '.own-pool .own-list' : `.own-list[data-group="${s.value}"]`;
-    $('clanView').querySelector(dest).append(s.closest('.own-chip')); saveGroups(); }; });
-  $('clanView').querySelectorAll('[data-ungroup]').forEach(b => { b.onclick = () => saveGroups(b.dataset.ungroup); });
+function bStatus() { const el = document.getElementById('ownStatus'); if (el) { bPaint(); } }
+// cada cambio se guarda tras una pausa corta; si llegan más mientras se guarda, se guardan después todos juntos
+function bChanged() {
+  B.status = 'wait'; clearTimeout(B.timer); B.timer = setTimeout(bSave, 700); bPaint();
+}
+function bSave() {
+  B.timer = null;
+  if (B.busy) { B.again = true; return; }
+  B.busy = true; B.status = 'busy'; bStatus();
+  const groups = B.groups.filter(g => g.accounts.length).map(g => ({id: g.id, name: g.name.trim() || null, accounts: g.accounts}));
+  api(`api/groups?${q()}`, {groups}).then(r => {
+    B.busy = false;
+    if (B.again || B.timer) { B.again = false; if (!B.timer) bSave(); return; }
+    B.status = 'ok';
+    if (r.data) { S.data = {...r.data, admin: S.data.admin}; bFrom(S.data); }
+    bPaint();
+  }).catch(err => { B.busy = false; B.status = 'err'; B.err = err.message; bPaint(); });
+}
+function bMove(tag, dest, at) {
+  const from = bGroupOf(tag); if (from) from.accounts = from.accounts.filter(t => t !== tag);
+  if (dest === '__nuevo') { const p = S.data.players.find(x => x.tag === tag); B.groups.push({id: bNewId(), name: p?.name || 'Jugador', accounts: [tag]}); }
+  else if (dest && dest !== '__suelta') { const g = B.groups.find(x => x.id === dest); if (g) g.accounts.splice(at ?? g.accounts.length, 0, tag); }
+  B.groups = B.groups.filter(g => g.accounts.length || g.fresh);
+}
+function bWire() {
+  const v = document.getElementById('ownBoard'); if (!v) return;
+  const opts = {animation: 160, ghostClass: 'sortable-ghost', chosenClass: 'sortable-chosen', forceFallback: true, fallbackOnBody: true, filter: '.own-move, .own-main', preventOnFilter: false, delay: 180, delayOnTouchOnly: true, touchStartThreshold: 5,
+    onStart: () => { S.dragging = true; }};
+  v.querySelectorAll('.own-list').forEach(l => Sortable.create(l, {...opts, group: 'cuentas', draggable: '.own-chip', sort: !l.dataset.new && l.dataset.group !== '',
+    onEnd: e => { S.dragging = false; if (e.from === e.to && e.oldIndex === e.newIndex) return;
+      const tag = e.item.dataset.tag, to = e.to.dataset.new ? '__nuevo' : e.to.dataset.group || '__suelta';
+      bMove(tag, to, to.startsWith('__') ? null : [...e.to.querySelectorAll('[data-tag]')].findIndex(c => c.dataset.tag === tag)); bChanged(); }}));
+  const box = document.getElementById('ownGroups');
+  if (box) Sortable.create(box, {...opts, handle: '.own-handle', draggable: '.own-group', onEnd: e => { S.dragging = false; if (e.oldIndex === e.newIndex) return;
+    const order = [...box.querySelectorAll('.own-group')].map(x => x.dataset.id); B.groups.sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id)); bChanged(); }});
+  const s = document.getElementById('ownSearch'); if (s) s.oninput = () => { B.q = s.value; bPaint(); };
+  v.querySelectorAll('[data-title]').forEach(i => { i.onchange = () => { const g = B.groups.find(x => x.id === i.dataset.title); if (g) { g.name = i.value.trim(); bChanged(); } }; });
+  v.querySelectorAll('[data-move]').forEach(sel => { sel.onchange = () => { bMove(sel.dataset.move, sel.value); bChanged(); }; });
+  v.querySelectorAll('[data-main]').forEach(b => { b.onclick = () => { const g = bGroupOf(b.dataset.main); if (!g || g.accounts[0] === b.dataset.main) return;
+    g.accounts = [b.dataset.main, ...g.accounts.filter(t => t !== b.dataset.main)]; bChanged(); }; });
+  v.querySelectorAll('[data-ungroup]').forEach(b => { b.onclick = () => { B.groups = B.groups.filter(g => g.id !== b.dataset.ungroup); bChanged(); }; });
+  v.querySelectorAll('[data-merge]').forEach(sel => { sel.onchange = () => { const a = B.groups.find(g => g.id === sel.dataset.merge), t = B.groups.find(g => g.id === sel.value);
+    if (a && t) { t.accounts.push(...a.accounts); B.groups = B.groups.filter(g => g !== a); bChanged(); } }; });
+  const nb = v.querySelector('[data-newgroup]'); if (nb) nb.onclick = () => { const id = bNewId(); B.groups.push({id, name: 'Jugador nuevo', accounts: [], fresh: true}); bPaint();
+    const i = document.querySelector(`[data-title="${id}"]`); i?.focus(); i?.select(); };
+  v.querySelectorAll('[data-sug]').forEach(b => { b.onclick = () => { const [x, y] = b.dataset.sug.split('|'), g = bGroupOf(x) || bGroupOf(y);
+    if (g) { [x, y].forEach(t => { if (!g.accounts.includes(t)) bMove(t, g.id); }); }
+    else { const ps = S.data.players, a = ps.find(p => p.tag === x), c = ps.find(p => p.tag === y), main = (a.th ?? 0) >= (c.th ?? 0) ? a : c;
+      B.groups.push({id: bNewId(), name: main.name, accounts: [main.tag, (main === a ? c : a).tag]}); }
+    bChanged(); }; });
+  v.querySelectorAll('[data-sugno]').forEach(b => { b.onclick = () => { B.hidden.add(b.dataset.sugno); try { localStorage.setItem('sugOcultas', JSON.stringify([...B.hidden])); } catch (e) { /* sin almacenamiento */ } bPaint(); }; });
+  const r = v.querySelector('[data-retry]'); if (r) r.onclick = () => bSave();
 }
 const SORTS = {index: p => p.index ?? -1, name: p => p.name.toLowerCase(), th: p => p.th ?? 0, used: p => p.used, liga_total: p => p.liga_total, dano_liga: p => p.values.dano_liga ?? -1, stars: p => p.stars, missed: p => p.missed, trend: p => p.trend ?? -9};
 function renderResumen(d) {
@@ -379,7 +467,7 @@ function renderAdmin(d) {
   $('clanView').innerHTML = `
     ${a.cloud && a.default ? '<div class="alert alert-danger"><i class="ti ti-alert-triangle me-1"></i>Sigues con el acceso inicial <b>admin/admin</b>. La web es pública: cualquiera que lo pruebe podría cambiar el clan. Cámbialo abajo.</div>' : ''}
     ${a.cloud ? `<div class="d-flex align-items-center gap-2 mb-3 small text-secondary"><i class="ti ti-user"></i>Sesión de ${esc(a.user)}<button class="btn btn-sm btn-ghost-secondary ms-auto" id="adminOut"><i class="ti ti-logout me-1"></i>Salir</button></div>` : ''}
-    ${sec('grupos', 'Cuentas ligadas a cada jugador', '', ownerBoard(d), true)}
+    ${sec('grupos', 'Cuentas ligadas a cada jugador', '', `<div id="ownBoard">${bBoard(d)}</div>`, true)}
     ${sec('aclan', 'Clanes', '', `<div class="card-body"><div class="mb-3">${a.clans.map(c => `<div class="cl-row"><i class="ti ti-shield text-secondary"></i><span class="flex-fill text-truncate"><b>${esc(c.name)}</b> <small>${esc(c.tag)}${c.tag === a.clan_tag ? ` · viendo este · ${plural(a.members, 'cuenta', 'cuentas')}` : ''}</small></span>${a.clans.length > 1 ? `<button class="btn btn-sm btn-ghost-danger" type="button" data-clan-out="${esc(c.tag)}" aria-label="Dejar de seguir ${esc(c.name)}"><i class="ti ti-trash me-1"></i>Quitar</button>` : ''}</div>`).join('')}</div>
       <form class="d-flex flex-wrap gap-2" id="adminTag" style="max-width:26rem"><input class="form-control flex-fill" style="width:auto" id="adminTagInput" placeholder="#2PP0JYLJ9" aria-label="Tag del clan que añadir" autocomplete="off" autocapitalize="characters"><button class="btn btn-primary" type="submit"><i class="ti ti-plus me-1"></i>Añadir clan</button></form></div>`, true)}
     ${esAdminSection(a)}
@@ -390,7 +478,7 @@ function renderAdmin(d) {
       <form class="d-flex flex-wrap gap-2" id="adminKey" style="max-width:40rem"><input class="form-control flex-fill" style="width:auto" type="password" id="adminKeyInput" placeholder="Nueva clave (eyJ0eXAi…)" aria-label="Nueva clave de la API" autocomplete="off"><button class="btn btn-primary" type="submit">Guardar clave</button></form>
       <div class="small text-secondary mt-2">Créala en developer.clashofclans.com con la IP <code>${esc(a.proxy_ip)}</code>.</div></div>`, false)}
     ${a.cloud ? sec('apass', 'Usuario y contraseña', '', `<div class="card-body"><form class="d-grid gap-2" id="adminPass" style="max-width:24rem"><input class="form-control" id="passUser" value="${esc(a.user)}" aria-label="Usuario" autocomplete="username" autocapitalize="none"><input class="form-control" type="password" id="passNew" placeholder="Contraseña nueva (8 caracteres o más)" aria-label="Contraseña nueva" autocomplete="new-password"><input class="form-control" type="password" id="passRepeat" placeholder="Repite la contraseña" aria-label="Repite la contraseña" autocomplete="new-password"><button class="btn btn-primary" type="submit">Cambiar acceso</button></form></div>`, a.default) : ''}`;
-  wireBoard();
+  bWire();
   const done = t => () => { toast(`<i class="ti ti-check me-1"></i>${t}`); load(); }, fail = err => toast(esc(err.message), 'danger');
   document.getElementById('adminOut')?.addEventListener('click', () => { sessionStorage.removeItem('clave'); load(); });
   $('adminSync').onclick = e => { e.currentTarget.disabled = true; watchProgress(12000); api('api/sync', {}).then(j => { if (!j.started) toast('Ya hay una recogida en marcha', 'secondary'); }).catch(fail); };
@@ -502,6 +590,118 @@ function renderWars(d) {
     ${sec('wother', 'Tus miembros en otros clanes', `Guerras normales fuera de ${esc(d.clan.name)}; no cuentan para el clan`, others, !has)}`;
 }
 
+// ---------- previsión de la liga: % por día, mapa de cada día con lo previsto de cada jugador, % general y puesto
+const lpPct = v => v == null ? '–' : Math.round(v * 100) + ' %';
+const lpTone = v => v == null ? 'bg-secondary-lt' : v >= .65 ? 'bg-green-lt' : v >= .35 ? 'bg-yellow-lt' : 'bg-red-lt';
+const lpStars = v => v == null ? '–' : dec(v, Number.isInteger(v) ? 0 : 1);
+const lpDayName = x => x.round ? `Día ${x.round}` : 'Sin fecha';
+function lpDayState(x) {
+  if (x.state === 'warEnded') return `<span class="badge ${RESULT[x.result][0]}">${RESULT[x.result][1]}</span>`;
+  return x.state === 'inWar' ? '<span class="badge bg-green-lt"><i class="ti ti-swords me-1"></i>En juego</span>' : x.state === 'preparation' ? '<span class="badge bg-azure-lt">Preparación</span>' : '<span class="badge bg-secondary-lt">Por jugar</span>';
+}
+// una línea por ataque: hecho (en color) o previsto (borde de puntos, con su % de pleno)
+function lpHit(h, dir) {
+  const to = h.pos != null ? `${dir} ${h.pos}. <bdi>${esc(h.name || '')}</bdi> <small>TH${h.th ?? '?'}</small>` : '';
+  if (h.real) return `<div class="lp-hit"><span class="es-chip es-chip-${h.stars}">${h.stars}★ ${Math.round(h.pct)} %</span><span class="lp-to">${to}</span></div>`;
+  return `<div class="lp-hit"><span class="es-chip lp-plan" title="Previsto: ${lpStars(h.stars)} estrellas de media, ${dec(h.pct, 0)} % de destrucción y ${lpPct(h.p3)} de pleno">${lpStars(h.stars)}★ ${dec(h.pct, 0)} %</span><span class="lp-to">${to} <small class="lp-p3">pleno ${lpPct(h.p3)}</small></span></div>`;
+}
+function lpCell(m, ended) {
+  if (!m) return '<div class="es-map-c es-map-empty">–</div>';
+  const make = m.make.length ? m.make.map(h => lpHit(h, '→')).join('') : `<div class="lp-none">${ended ? 'No atacó' : 'Sin ataque previsto'}</div>`;
+  const take = m.take.length ? m.take.map(h => lpHit(h, '←')).join('') : `<div class="lp-none">${ended ? 'Nadie la atacó' : 'Sin ataque previsto del rival'}</div>`;
+  return `<div class="es-map-c lp-c"><div class="es-map-n"><b>${m.pos}.</b> <bdi>${esc(m.name)}</bdi><small>TH${m.th}</small></div>
+    <div class="lp-sum"><span class="lp-make" title="Estrellas que ${ended ? 'hizo' : 'se espera que haga'}"><i class="ti ti-sword"></i>${lpStars(m.make_exp ?? 0)}★</span><span class="text-secondary">vs</span><span class="lp-take" title="Estrellas que ${ended ? 'le hicieron' : 'se espera que le hagan'}"><i class="ti ti-shield"></i>${lpStars(m.take_exp ?? 0)}★</span></div>
+    <div class="lp-k">Hace</div>${make}<div class="lp-k">Recibe</div>${take}</div>`;
+}
+function lpMatrix(mx) {
+  if (!mx || !mx.a?.length) return '';
+  const head = mx.b.map(b => `<th class="text-center" title="${esc(b.name)} · TH${b.th}${b.best ? ` · ya tiene ${b.best}★` : ''}">${b.pos}<div class="small text-secondary">TH${b.th}</div></th>`).join('');
+  const rows = mx.a.map((a, i) => `<tr><td class="text-nowrap"><b>${a.pos ?? ''}.</b> ${esc(a.name)} <small class="text-secondary">TH${a.th}</small></td>${mx.b.map((b, j) => { const p3 = mx.p3[i][j];
+    return `<td class="text-center lp-mx" style="--h:${p3 / 100}" title="${esc(a.name)} contra ${b.pos}. ${esc(b.name)}: ${p3} % de pleno, ${dec(mx.e[i][j], 1)}★${mx.pct ? ` y ${dec(mx.pct[i][j], 0)} %` : ''} de media"><b>${p3} %</b><div class="small">${dec(mx.e[i][j], 1)}★${mx.pct ? ` · ${dec(mx.pct[i][j], 0)} %` : ''}</div></td>`; }).join('')}</tr>`).join('');
+  return `<details class="mt-3"><summary class="small text-secondary"><i class="ti ti-table me-1"></i>Qué se espera de cada jugador contra cada aldea: % de pleno, estrellas y destrucción</summary>
+    <div class="table-responsive mt-2"><table class="table table-sm table-vcenter mb-0 lp-mx-t"><thead><tr><th>Jugador · aldea rival →</th>${head}</tr></thead><tbody>${rows}</tbody></table></div></details>`;
+}
+function lpDay(x, us) {
+  const ended = x.state === 'warEnded', n = Math.max(x.players.length, x.rivals.length), them = new Map(x.rivals.map(r => [r.pos, r]));
+  const rows = Array.from({length: n}, (_, i) => { const a = x.players[i], b = them.get(a?.pos ?? i + 1);
+    return `<div class="es-map-r">${lpCell(a, ended)}<i class="ti ti-arrows-horizontal text-secondary"></i>${lpCell(b, ended)}</div>`; }).join('');
+  const e = x.exp || {}, live = x.state === 'inWar';
+  const score = ended ? `<div class="es-bat-n">${x.us.stars}<span>–</span>${x.them.stars}</div>` : `<div class="es-bat-n" title="Estrellas esperadas al acabar">${lpStars(e.us)}<span>–</span>${lpStars(e.them)}</div>`;
+  const sub = ended ? `${dec(x.us.pct, 1)} % frente a ${dec(x.them.pct, 1)} % de destrucción` : `Previsto: ${dec(e.us_pct, 0)} % frente a ${dec(e.them_pct, 0)} % de destrucción · entre ${e.us_lo} y ${e.us_hi}★ frente a ${e.them_lo}-${e.them_hi}★${live && x.us ? ` · ahora ${x.us.stars}-${x.them?.stars ?? 0}` : ''}`;
+  return `<div class="d-flex flex-wrap align-items-center gap-2 mb-2"><b>${lpDayName(x)}${x.date ? ` · ${x.date}` : ''}</b>${lpDayState(x)}${x.deduced ? '<span class="badge bg-secondary-lt" title="La API aún no la ha publicado: se deduce del calendario">deducida</span>' : !x.known && !ended ? '<span class="badge bg-secondary-lt" title="Aún no se sabe qué día toca: se usa la última alineación conocida">día sin confirmar</span>' : ''}
+      ${ended ? '' : `<span class="ms-auto lp-win ${lpTone(x.win)}" title="Veces que ganamos esta guerra en las simulaciones de la liga">${lpPct(x.win)} de victoria</span>`}</div>
+    <div class="es-bat-score es-map-score"><div class="es-bat-s"><b><bdi>${esc(us || 'Nosotros')}</bdi></b></div>${score}<div class="es-bat-s r"><b><bdi>${esc(x.rival_name)}</bdi></b></div></div>
+    <div class="small text-secondary text-center mb-2">${sub}</div>
+    ${ended ? '' : '<div class="small text-secondary mb-1"><i class="ti ti-info-circle me-1"></i>Cada jugador: estrellas que hará (<i class="ti ti-sword"></i>) frente a las que le harán (<i class="ti ti-shield"></i>). Lo nuestro sigue el plan de más % de victoria; lo del rival, su mejor reparto. Con borde de puntos, lo previsto; en color, lo ya hecho.</div>'}
+    <div class="es-map lp-map">${rows}</div>
+    ${ended ? '' : lpMatrix(x.matrix)}`;
+}
+function lpBlock(F) {
+  if (!F || !F.days?.length) return '';
+  const f = F.forecast || {}, days = F.days, key = x => `${x.round ?? 'x'}|${x.rival}`;
+  const cur = days.find(x => key(x) === S.ligaDay) || days.find(x => x.state !== 'warEnded') || days[days.length - 1];
+  const kpi = (t, v, sub, tip = '') => `<div class="lp-kpi" title="${tip}"><div class="subheader">${t}</div><div class="h1 mb-0">${v}</div>${sub ? `<div class="small text-secondary">${sub}</div>` : ''}</div>`;
+  const ranks = (F.ranks || []).map((p, i) => `<div class="lp-rk ${i + 1 === f.rank ? 'on' : ''}" title="${i + 1}º: ${lpPct(p)}"><div class="lp-rk-b" style="height:${Math.max(2, Math.round(p * 100))}%"></div><small>${i + 1}º</small></div>`).join('');
+  const pills = days.map(x => `<button type="button" class="lp-pill ${key(x) === key(cur) ? 'on' : ''}" data-lday="${esc(key(x))}"><span>${lpDayName(x)}</span><small class="text-truncate"><bdi>${esc(x.rival_name)}</bdi></small><span class="badge ${x.state === 'warEnded' ? RESULT[x.result][0] : lpTone(x.win)}">${x.state === 'warEnded' ? RESULT[x.result][1] : lpPct(x.win)}</span></button>`).join('');
+  const when = F.ts ? new Date(F.ts * 1000).toLocaleString('es-ES', {day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit'}) : null;
+  return `<div class="card mb-3"><div class="card-body">
+    <div class="d-flex flex-wrap align-items-center gap-2 mb-3"><h3 class="card-title mb-0"><i class="ti ti-crystal-ball me-1"></i>Previsión de la liga</h3>
+      <span class="small text-secondary ms-auto">${S.visiting ? '<i class="ti ti-refresh spin me-1"></i>Actualizando con los últimos datos…' : when ? `<i class="ti ti-clock me-1"></i>Calculada el ${when}` : ''}</span></div>
+    ${F.off ? '<div class="alert alert-info py-2"><i class="ti ti-info-circle me-1"></i>El clan no está ahora en liga: es lo último que se calculó.</div>' : ''}${F.error ? `<div class="alert alert-warning py-2">${esc(F.error)}</div>` : ''}
+    <div class="lp-kpis">
+      ${kpi('Victoria general', lpPct(f.win_avg ?? f.win_season), f.left ? `media de las ${plural(f.left, 'guerra', 'guerras')} que quedan` : 'de la temporada', 'Media del % de ganar cada guerra que queda')}
+      ${lpRankKpi(F, f, kpi)}
+      ${kpi('Victorias esperadas', `${dec(f.wins_exp, 1)} <small class="fs-4 text-secondary">de ${f.games}</small>`, `${plural(f.wins, 'ganada', 'ganadas')} ya`)}
+      ${kpi('Estrellas al final', dec(f.stars_mean, 0), f.stars_lo != null ? `entre ${f.stars_lo} y ${f.stars_hi}` : '')}
+      ${kpi('Quedar 1º', lpPct(f.first), f.promote != null ? `ascenso ${lpPct(f.promote)}${f.demote != null ? ` · descenso ${lpPct(f.demote)}` : ''}` : '')}
+      <div class="lp-kpi"><div class="subheader">Probabilidad de cada puesto</div><div class="lp-rks">${ranks}</div></div>
+    </div>
+    ${lpCover(F.cover)}
+    <div class="lp-pills mt-3" role="tablist" aria-label="Día de guerra">${pills}</div>
+    <div class="mt-3">${lpDay(cur, F.us_name)}</div>
+  </div></div>`;
+}
+// con qué historial se ha calculado: ligas y guerras normales de todos los jugadores de la liga
+function lpCover(c) {
+  if (!c) return '';
+  const since = c.since ? new Date(c.since * 1000).toLocaleDateString('es-ES', {month: 'short', year: 'numeric'}) : null;
+  const miss = c.players - c.known;
+  return `<div class="small text-secondary mt-3"><i class="ti ti-history me-1"></i>Calculado con todo el historial de guerras conocido${since ? ` desde ${since}` : ''}: <b>${num(c.atk_cwl + c.atk_war)}</b> ataques (${num(c.atk_cwl)} de liga y ${num(c.atk_war)} de guerras normales) y <b>${num(c.def_cwl + c.def_war)}</b> defensas (${num(c.def_cwl)} de liga y ${num(c.def_war)} normales) de ${num(c.known)} de los ${num(c.players)} jugadores de la liga. El modelo aprende de ${num(c.rows)} ataques en total.${miss > 0 ? ` Faltan ${plural(miss, 'jugador', 'jugadores')} por bajar: se completan solos en las próximas visitas.` : ''}</div>`;
+}
+// quien entra o sale del clan aparece sin esperar a la recogida diaria
+function membersVisit() {
+  api('api/miembros_visita').then(r => { if (r.changed) { toast('<i class="ti ti-users me-1"></i>Lista de miembros actualizada'); S.fresh = true; load(); } }).catch(() => {});
+}
+// puesto previsto: si dos puestos están casi igual de probables, se dice el rango y no uno al azar (si no, cambia de un
+// recálculo a otro por décimas). «Ahora» solo cuando ya hay alguna guerra terminada: antes todos van a 0 estrellas.
+function lpRankKpi(F, f, kpi) {
+  const r = F.ranks || [], now = F.rounds_done ? f.rank_now : null;
+  if (!r.length) return kpi('Puesto previsto', '–', '');
+  const order = r.map((p, i) => [p, i + 1]).sort((a, b) => b[0] - a[0]);
+  const close = order.filter(([p]) => order[0][0] - p < .05).map(([, k]) => k).sort((a, b) => a - b);
+  let lo = order[0][1], hi = lo, sum = r[lo - 1];       // tramo de puestos seguidos más corto que reúne el 70 %
+  while (sum < .7 && (lo > 1 || hi < r.length)) { if (hi >= r.length || (lo > 1 && r[lo - 2] >= r[hi])) sum += r[--lo - 1]; else sum += r[++hi - 1]; }
+  const big = close.length > 1 ? `${close[0]}º–${close[close.length - 1]}º` : `${order[0][1]}º`;
+  const sub = close.length > 1 ? `casi empate: ${close.map(k => `${k}º ${lpPct(r[k - 1])}`).join(', ')}` : `${lpPct(order[0][0])} de probabilidad`;
+  return kpi('Puesto previsto', big, `${sub} · ${lo === hi ? `${lo}º` : `entre ${lo}º y ${hi}º`} con un ${lpPct(sum)}${now ? ` · ahora ${now}º` : ' · aún sin clasificación'}`,
+    'Miles de simulaciones de la liga: el puesto más repetido (o los que van casi a la par) y el tramo de puestos donde cae el 70 % de las veces');
+}
+function lpWire() {
+  $('clanView').querySelectorAll('[data-lday]').forEach(b => b.onclick = () => { S.ligaDay = b.dataset.lday; paint(); });
+}
+// entrar en Ligas recalcula la previsión con los últimos datos; el servidor decide si hace falta, para no gastar cuota en cada visita
+function lpVisit() {
+  if (S.visiting) return;
+  S.visiting = true;
+  const done = () => { S.visiting = false; if (S.sub === 'ligas' && S.data) paint(); };
+  api('api/liga_visita').then(r => {
+    if (!r.started) return done();
+    S.visiting = false;
+    if (r.ok === false) toast(esc(r.error || 'No se pudo actualizar la liga'), 'danger');
+    S.fresh = true; load();
+  }).catch(done);
+}
+
 // ---------- ligas: sólo liga
 function renderLeagues(d) {
   const se = d.seasons, has = se.length > 0, months = se.map(s => s.season.slice(0, 7));
@@ -521,6 +721,7 @@ function renderLeagues(d) {
       <div class="text-center"><div class="subheader" title="Si hay empate a estrellas, desempata la destrucción acumulada">Destrucción acumulada</div><div class="h1 mb-0">${cur.destruction == null ? '–' : dec(cur.destruction, 1) + ' %'}</div></div>
       <div class="text-center"><div class="subheader">Victorias-Empates-Derrotas</div><div class="h1 mb-0">${cur.won ?? 0}-${cur.tied ?? 0}-${cur.lost ?? 0}</div></div>
       <div class="hero-tracker">${tracker(rd, liveCwl)}</div></div></div>` : ''}
+    ${d.forecast && (!d.forecast.season || !cur || d.forecast.season.slice(0, 7) === month) ? lpBlock(d.forecast) : ''}
     ${rows.length ? warBlock('l', rows, d.heat, {title: 'Rondas', one: 'ronda', many: 'rondas', label, live: liveCwl, round: w => `Ronda ${num_[w.end_ts]}`, owners: d.owner_names, pred: d.pred}) : sec('lnone', 'Rondas', '', warCards([], {live: liveCwl}), true)}
     ${d.owners[month] ? sec('lplay', 'Jugadores de la temporada', '', ownerTable(d.owners[month], 'Sin rondas', true), true) : ''}
     ${sec('ljug', 'Cuentas por temporada', 'Estrellas · ataques usados · % total y % medio', `<div class="table-responsive"><table class="table table-vcenter card-table rank-table mb-0"><thead><tr><th>Cuenta</th>${months.map(m => `<th class="text-end">${m}</th>`).join('')}</tr></thead>
@@ -535,6 +736,7 @@ function renderLeagues(d) {
     })}`;
   const pick = document.getElementById('seasonPick');
   if (pick) pick.onchange = e => { S.season = e.target.value; S.openWar = null; paint(); };
+  lpWire();
 }
 
 // ---------- ficha de jugador
@@ -645,7 +847,7 @@ function paintHead(m) {
   const syncing = m.syncing, full = m.full_ts ? new Date(m.full_ts * 1000).toLocaleString('es-ES', {day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit'}) : 'nunca';
   const next = m.next ? new Date(m.next * 1000).toLocaleString('es-ES', {weekday: 'long', hour: '2-digit', minute: '2-digit'}).replace(', ', ' a las ') : null;
   $('clanSync').innerHTML = syncing ? '<i class="ti ti-refresh spin me-1"></i>Recogiendo datos…' : `<i class="ti ti-clock me-1"></i>Última recogida ${full}${next ? ` · próxima ${next}` : ' · se recoge una vez al día'}`;
-  $('clanRefresh').disabled = syncing; $('clanRefresh').classList.toggle('d-none', !canEdit());
+  $('clanRefresh').disabled = syncing; $('clanRefresh').classList.toggle('d-none', !canEdit() || S.sub === 'ligas');
   $('clanError').classList.toggle('d-none', !m.error); $('clanError').textContent = m.error || '';
 }
 // El desglose ocupa lo visible aunque la tabla tenga scroll lateral.
@@ -674,7 +876,7 @@ function paintProgress(p) {
   const box = $('clanProgress'), on = !!p?.active;
   box.classList.toggle('d-none', !on);
   if (!on) return;
-  const who = {diaria: 'Recogida automática', panel: 'Recogida manual', admin: 'Recálculo'}[p.source] || 'Cálculo';
+  const who = {diaria: 'Recogida automática', panel: 'Recogida manual', admin: 'Recálculo', visita: 'Actualización al entrar en Ligas'}[p.source] || 'Cálculo';
   box.innerHTML = `<div class="d-flex flex-wrap align-items-baseline gap-2"><b class="me-1"><i class="ti ti-refresh spin me-1"></i>${esc(p.label)}</b>${p.detail ? `<span class="small text-secondary">${esc(p.detail)}</span>` : ''}<b class="ms-auto">${num(p.pct)} %</b></div>
     <div class="progress progress-sm mt-1" role="progressbar" aria-label="Avance del cálculo" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${p.pct}"><div class="progress-bar" style="width:${p.pct}%"></div></div>
     <div class="small text-secondary mt-1">${esc(who)} · fase ${num(p.step)} de ${num(p.steps?.length)}. ${S.data ? 'Lo que ves es de la recogida anterior: se actualizará solo al terminar.' : 'Los datos aparecerán solos al terminar.'}</div>`;
@@ -741,6 +943,9 @@ window.Clan = {
     S.openWar = S.openRow = null; S.data = null; clearCharts(); $('clanView').innerHTML = skeleton(); S.enter = true;
     if (['jugador', 'persona'].includes(S.sub) && !S.tag) S.sub = 'miembros';
     window.scrollTo(0, 0); load();
+    $('clanRefresh').classList.toggle('d-none', !canEdit() || S.sub === 'ligas');
+    if (S.sub === 'ligas') lpVisit();
+    if (['admin', 'ligas', 'miembros'].includes(S.sub)) membersVisit();
   },
   repaint() { paint(); },    // cambio de tema: las gráficas toman los colores nuevos
   use(tag) {                 // otro clan: mismas subpestañas con sus datos

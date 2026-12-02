@@ -106,6 +106,15 @@ def _gain(p, best):
     return sum(p[s] * max(0, s - best) for s in range(4))
 
 
+PCT_PRIOR = (31.0, 67.0, 78.0, 100.0)     # destrucción media con 0, 1, 2 y 3 estrellas si el modelo no trae la suya
+
+
+def exp_pct(p, prob=None):
+    """Destrucción esperada de un ataque: la media de cada nota de estrellas, pesada por su probabilidad."""
+    t = getattr(prob, "pct", None) or {}
+    return round(sum(p[s] * float(t.get(s, t.get(str(s), PCT_PRIOR[s]))) for s in range(4)), 1)
+
+
 def value(p, best, goal="stars"):
     """Lo que vale una pareja ataque-aldea: estrellas que añade sobre las que ya tiene la aldea (y un poco por pleno).
     Con goal="triples", la probabilidad de pleno (y un poco por estrella); con "bold", estrellas y un buen extra por
@@ -396,7 +405,7 @@ def build(prob, attackers, bases, size, cwl=True, seed=0, stars_now=0, rival=Non
     bases = sorted(bases, key=lambda b: b.get("pos") or 99)
     dist = grid(prob, attackers, bases, size, cwl)
     open_ = [b for b in bases if b.get("best", 0) < 3]
-    empty = {"assign": [], "reserves": [], "uncovered": [], "tau": None, "triples": 0, "stars": 0, "lo": 0, "hi": 0, "shape": "none", "matrix": _matrix(attackers, bases, dist), "stars_now": stars_now,
+    empty = {"assign": [], "reserves": [], "uncovered": [], "tau": None, "triples": 0, "stars": 0, "lo": 0, "hi": 0, "shape": "none", "matrix": _matrix(attackers, bases, dist, prob), "stars_now": stars_now,
              "mirror": {"triples": 0, "stars": 0}, "best_stars": {"triples": 0, "stars": 0}, "stars_free": 0, "triples_free": 0, "done": sum(1 for b in bases if b.get("best", 0) >= 3), "alt": None,
              "covered": 0, "open": len(open_), "attacks": len(attackers), "goal": "win", "same": False, "win": None, "final": None, "style": "stars", "tried": []}
     if not attackers or not open_:
@@ -409,7 +418,7 @@ def build(prob, attackers, bases, size, cwl=True, seed=0, stars_now=0, rival=Non
         for i, j in sorted(p_.items(), key=lambda kv: (attackers[kv[0]].get("pos") or 99, (phase or {}).get(kv[0], 1), bases[kv[1]].get("pos") or 99)):
             a, b, p = attackers[i], bases[j], dist[i][j]
             rows.append({"a_pos": a.get("pos"), "a": a["name"], "a_tag": a["tag"], "a_th": a["th"], "b_pos": b.get("pos"), "b": b["name"], "b_tag": b["tag"], "b_th": b["th"], "best": b.get("best", 0),
-                         "p3": round(p[3], 3), "p2": round(p[2], 3), "stars": round(_gain(p, b.get("best", 0)) + b.get("best", 0), 2), "tier": _tier(p[3]), "goal": _goal(p),
+                         "p3": round(p[3], 3), "p2": round(p[2], 3), "stars": round(_gain(p, b.get("best", 0)) + b.get("best", 0), 2), "pct": exp_pct(p, prob), "e": round(_gain(p, 0), 2), "tier": _tier(p[3]), "goal": _goal(p),
                          "why": _why(prob, a, b), "up": _up(a, b), "phase": (phase or {}).get(i, 1), "lone": i in lone, "ok": worth(p, b.get("best", 0))})
         return rows
 
@@ -488,10 +497,11 @@ def _why(prob, a, b):
             "hard": round(-(prob.ud.get(b["tag"], 0.0) + 2 * prob.form_d.get(b["tag"], 0.0)), 2)}
 
 
-def _matrix(attackers, bases, dist):
+def _matrix(attackers, bases, dist, prob=None):
     seen = {}
     for i, a in enumerate(attackers):       # con dos ataques libres la cuenta sale una sola vez
         seen.setdefault(a["tag"], i)
     keep = list(seen.values())
     return {"a": [{"pos": attackers[i].get("pos"), "name": attackers[i]["name"], "th": attackers[i]["th"]} for i in keep], "b": [{"pos": b.get("pos"), "name": b["name"], "th": b["th"], "best": b.get("best", 0)} for b in bases],
-            "p3": [[round(p[3] * 100) for p in dist[i]] for i in keep], "e": [[round(_gain(p, 0), 1) for p in dist[i]] for i in keep]}
+            "p3": [[round(p[3] * 100) for p in dist[i]] for i in keep], "e": [[round(_gain(p, 0), 1) for p in dist[i]] for i in keep],
+            "pct": [[exp_pct(p, prob) for p in dist[i]] for i in keep], "tag": [attackers[i]["tag"] for i in keep]}

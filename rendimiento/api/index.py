@@ -66,6 +66,26 @@ class handler(BaseHTTPRequestHandler):
         self.send_json({"ok": all(done), "clans": len(rows), "failed": done.count(False)}, 200 if all(done) else 500)
 
     def do_GET(self):
+        try:
+            self._get()
+        except Exception as e:      # noqa: BLE001 — la web espera JSON: nunca la página de error de Vercel
+            self.fail(e)
+
+    def do_POST(self):
+        try:
+            self._post()
+        except Exception as e:      # noqa: BLE001
+            self.fail(e)
+
+    def fail(self, e):
+        import traceback
+        traceback.print_exc()
+        try:
+            self.send_json({"error": str(e) if isinstance(e, RuntimeError) else f"Error inesperado: {e}"}, 503 if isinstance(e, RuntimeError) else 500)
+        except OSError:
+            pass
+
+    def _get(self):
         path, q = self.route()
         try:
             clan.use_clan(q.get("clan"))
@@ -85,6 +105,10 @@ class handler(BaseHTTPRequestHandler):
                 return self.send_json(clan.leagues_view())
             if path == "escenarios":
                 return self.send_json(clan.escenarios_view())
+            if path == "liga_visita":
+                return self.send_json(clan.visit_refresh())
+            if path == "miembros_visita":
+                return self.send_json(clan.members_refresh())
             if path == "vivo":
                 return self.send_json(clan.live_view())
             if path == "player":
@@ -97,7 +121,7 @@ class handler(BaseHTTPRequestHandler):
             return self.send_json({"error": str(e)}, 400)
         self.send_json({"error": "No existe."}, 404)
 
-    def do_POST(self):
+    def _post(self):
         path, q = self.route()
         if path not in ("login", "admin", "groups", "sync", "tag", "key", "password", "liga", "clans"):
             return self.send_json({"error": "No existe."}, 404)
@@ -108,8 +132,9 @@ class handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
             if path == "admin":
                 return self.send_json(clan.admin_info())
-            if path == "groups":
+            if path == "groups":       # devuelve ya los datos con los jugadores nuevos: releerlos podría dar los de antes
                 clan.save_groups(body.get("groups"))
+                return self.send_json({"ok": True, "data": clan.overview(q.get("kind", "all"), int(q.get("days", 0)))})
             elif path == "sync":
                 started = not clan.running().locked() and not clan.progress_state().get("active")   # puede ir en otra instancia
                 if started:

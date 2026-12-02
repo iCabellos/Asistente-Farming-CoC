@@ -16,8 +16,10 @@ import contextvars
 import json
 import os
 import tempfile
+import re
 import threading
 import time
+import uuid
 from pathlib import Path
 from urllib.parse import quote, unquote
 
@@ -27,6 +29,7 @@ SETTINGS = Path(os.environ.get("CLAN_SETTINGS", ROOT / "clan.json"))
 DB = Path(os.environ.get("CLAN_DB", ROOT / "clan.db"))
 PRIMERO = "clan"                 # archivo del clan que ya había antes de poder seguir varios
 BLOB_AJUSTES = "clan/ajustes.json"
+BLOB_AJUSTES_V = "clan/ajustes/"       # una versión por guardado; el fijo dice cuál vale
 TTL_DB, TTL_AJUSTES = 180, 20    # cada consulta al almacén gasta cuota: los datos cambian poco
 GET_INTENTOS, GET_ESPERA = 12, 0.5
 ESCRITO_HACE = 30                # si la última escritura es de hace menos, la recogida puede seguir viva
@@ -86,14 +89,18 @@ def _limpio(etag):
     return str(etag or "").removeprefix("W/").strip('"')
 
 
-def _bajar(m):
-    """Contenido de esa versión exacta; si la caché sigue dando otra, espera y reintenta."""
+def _bajar(m, vieja=False):
+    """Contenido de esa versión exacta; si la caché sigue dando otra, espera y reintenta. Con vieja=True, si no llega,
+    devuelve lo que sirva la caché (etag incluido) para poder leer mientras tanto."""
     from vercel.blob.sync import get_blob
+    r = None
     for intento in range(GET_INTENTOS):
         r = get_blob(m.pathname, access="private")
         if _limpio(r.metadata.etag) == _limpio(m.etag):
-            return bytes(r.body)
+            return (bytes(r.body), m.etag) if vieja else bytes(r.body)
         time.sleep(GET_ESPERA)
+    if vieja and r is not None:
+        return bytes(r.body), None
     raise RuntimeError("El almacén aún no sirve la última versión; reinténtalo en unos segundos.")
 
 
@@ -188,12 +195,19 @@ def ruta_db():
         if time.time() - x["visto"] > TTL_DB:
             try:
                 m = _meta(_blob_db(f))
-                if m and m.etag != x["etag"]:
+                if m and (m.etag != x["etag"] or x.get("vieja")):
                     tmp = _tmp(f).with_suffix(".nuevo")
-                    tmp.write_bytes(_bajar(m))
+                    if x["etag"] is None or x.get("vieja"):
+                        # sin copia buena: mejor leer la que sirva la caché que fallar; queda marcada y no se publica
+                        data, etag = _bajar(m, vieja=True)
+                        x["vieja"] = etag is None
+                    else:
+                        data, etag = _bajar(m), m.etag
+                        x["vieja"] = False
+                    tmp.write_bytes(data)
                     tmp.replace(_tmp(f))
-                    x["etag"] = m.etag
-                x["visto"] = time.time()
+                    x["etag"] = etag or m.etag
+                x["visto"] = time.time() - (TTL_DB - 10 if x.get("vieja") else 0)     # la vieja se vuelve a mirar enseguida
             except Exception:
                 if x["etag"] is None:
                     raise
@@ -206,6 +220,8 @@ def publicar_db():
         f = archivo()
         with _lock:
             x = _copia(f)
+            if x.get("vieja"):
+                raise RuntimeError("El almacén aún servía una copia antigua de los datos: no se ha guardado para no pisar lo nuevo. Reinténtalo en un minuto.")
             x["etag"] = subir(_blob_db(f), _tmp(f).read_bytes(), "application/octet-stream")
             x["visto"] = time.time()
 
@@ -225,12 +241,24 @@ def leer_ajustes(fresco=False):
                 m = _meta(BLOB_AJUSTES)
                 etag = m.etag if m else None
                 if _ajustes["datos"] is None or etag != _ajustes["etag"]:
-                    _ajustes.update(datos=json.loads(_bajar(m)) if m else {}, etag=etag)
+                    _ajustes.update(datos=_leer_version(m) if m else {}, etag=etag)
                 _ajustes.update(visto=time.time(), forzado=time.time() if forzar else _ajustes["forzado"])
             except Exception:
                 if fresco or _ajustes["datos"] is None:
                     raise
         return {"clan_tag": os.environ.get("CLAN_TAG"), **_ajustes["datos"]}    # el panel admin manda sobre la variable
+
+
+def _leer_version(m):
+    """Los ajustes van por versiones: cada guardado sube un archivo de nombre nuevo (que la caché nunca puede tener viejo)
+    y el fijo dice en su tipo cuál vale; el tipo llega con `head`, que no pasa por la caché. Así, leer justo después de
+    guardar (por ejemplo, al mover cuentas entre jugadores) da siempre lo último. Los guardados antiguos sin versión
+    se leen como antes."""
+    _, _, v = (getattr(m, "content_type", None) or "").partition("; v=")
+    if v and re.fullmatch(r"[0-9a-f]{32}", v):
+        from vercel.blob.sync import get_blob
+        return json.loads(get_blob(f"{BLOB_AJUSTES_V}{v}.json", access="private").body)
+    return json.loads(_bajar(m))
 
 
 def guardar_ajustes(s):
@@ -240,5 +268,7 @@ def guardar_ajustes(s):
         tmp.replace(SETTINGS)
         return
     with _lock:
-        etag = subir(BLOB_AJUSTES, json.dumps(s, ensure_ascii=False).encode("utf-8"), "application/json")
+        data, v = json.dumps(s, ensure_ascii=False).encode("utf-8"), uuid.uuid4().hex
+        subir(f"{BLOB_AJUSTES_V}{v}.json", data, "application/json")
+        etag = subir(BLOB_AJUSTES, data, f"application/json; v={v}")
         _ajustes.update(datos=s, etag=etag, visto=time.time())

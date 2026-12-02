@@ -138,13 +138,15 @@ def equip_z(villages):
     return out
 
 
-def usage_rates(rows, now, skip=(), cwl=1):
-    """Asistencia ponderada de cada jugador, en liga o en guerras normales: lo reciente manda. Devuelve {tag: (ataques, guerras)}."""
+def usage_rates(rows, now, skip=(), cwl=1, other=0.0):
+    """Asistencia ponderada de cada jugador, en liga o en guerras normales: lo reciente manda. Devuelve {tag: (ataques, guerras)}.
+    `other` es el peso de las guerras del otro tipo (0 = no cuentan): así entra todo el historial, pero lo parecido pesa más."""
     u, n = defaultdict(float), defaultdict(float)
     for r in rows:
-        if bool(r["cwl"]) != bool(cwl) or r["end"] in skip:
+        same = bool(r["cwl"]) == bool(cwl)
+        if (not same and not other) or r["end"] in skip:
             continue
-        w = .5 ** (max(now - r["end"], 0) / (USE_HALF_DAYS * 86400))
+        w = .5 ** (max(now - r["end"], 0) / (USE_HALF_DAYS * 86400)) * (1.0 if same else other)
         n[r["tag"]] += w
         u[r["tag"]] += w * min(r["used"], r["per"]) / max(r["per"], 1)
     return {t: (u[t], n[t]) for t in n}
