@@ -20,6 +20,7 @@ Nada se ajusta a mano por liga o por clan: nivel, memoria, puntería, asistencia
 import math
 import random
 import statistics
+from collections import defaultdict
 from itertools import product
 
 import modelo
@@ -34,7 +35,13 @@ HIST_SIMS = 120
 PRACTICAL = .005          # por debajo de este margen en miles de simulaciones se da por resuelto en la práctica
 MIN_INACTIVE_WARS = 3     # sin atacar en tantas guerras seguidas se da por hecho que no atacará
 USE_PRIOR_WEIGHT = 2      # peso de la media del clan frente al historial de la cuenta
-OTHER_USE_WEIGHT = .5     # en la asistencia, una guerra normal pesa la mitad que una de liga (también cuenta, pero se parece menos)
+CWL_USE = None            # asistencia fija en liga (p. ej. .98); None = la histórica de cada cuenta. Probado con la liga real de
+                          # noviembre: con .98 la previsión se pasaba ~10★ por guerra (error 11,2★ frente a 4,0★): se queda la histórica
+PART_N = 10                 # si atacará: lo que hizo en sus 10 últimas participaciones (liga o guerra), X/10
+LAST_N, LAST_W = 5, .7     # si atacará: 70 % sus 5 últimas guerras (liga o normal) y 30 % el resto. Medido con 11.187 alineaciones
+                          # de liga reales: error 0,394 (todo el historial) → 0,367; solo las 5 últimas daba 0,379
+SURE_USE = .98            # «Atacará seguro» en Admin: lo sabe quien administra y los datos no (p. ej. vuelve tras una liga sin atacar)
+OTHER_USE_WEIGHT = 1.0    # en la asistencia, una guerra normal pesa lo mismo que una de liga (lo pidió el dueño: cuenta toda la participación)
 SHIFTS = (-1.28, -.52, 0.0, .52, 1.28)   # cinco tipos de día, de muy malo a muy bueno, igual de probables
 
 
@@ -320,7 +327,7 @@ def fit(L, rng=None, data=None, hp=None, light=False, on=None):
         rows = modelo.merge(rows)
     villages = data.get("villages") or {}
     if light:
-        prob = modelo.train(rows, villages, hp=hp or data.get("hp") or modelo.DEFAULT_HP, tune=False, report=False, steps=350)
+        prob = modelo.train(rows, villages, hp=hp or data.get("hp") or modelo.DEFAULT_HP, tune=False, report=False, steps=350, use_strength=data.get("strength"))
     else:
         prob = modelo.train(rows, villages, hp=hp or data.get("hp"), on=on)
     seen, used = {}, {}
@@ -335,7 +342,18 @@ def fit(L, rng=None, data=None, hp=None, light=False, on=None):
         rate[c["tag"]] = (sum(v for k, v in used.items() if k[0] == c["tag"]) + modelo.PRIOR["use"] * USE_PRIOR_WEIGHT) / (n + USE_PRIOR_WEIGHT)
     now = L.get("now") or cut or 0
     hist = modelo.usage_rates(data.get("usage") or [], now, skip=set(ends), cwl=L.get("cwl", True), other=OTHER_USE_WEIGHT) if now else {}
-    model = {"prob": prob, "seen": seen, "used": used, "rate": rate, "hist": hist, "sigma": prob.info.get("war_sigma", modelo.PRIOR["war_sigma"]), "aim": {}, "levels": {}}
+    part = defaultdict(list)          # sus participaciones, de cualquier tipo, con lo jugado en esta liga
+    skip = set(ends)
+    for u in data.get("usage") or []:
+        if u["end"] not in skip and (not now or u["end"] <= now) and not u.get("excused"):
+            part[u["tag"]].append((u["end"], int(u["used"] >= 1)))
+    for w in ended(L):
+        for sd in (w["a"], w["b"]):
+            for m in sd["members"]:
+                part[m["tag"]].append((_war_end(w), int(bool(m["atk"]))))
+    part = {t: (sum(p for _, p in sorted(v)[-PART_N:]), len(sorted(v)[-PART_N:])) for t, v in part.items()}
+    model = {"prob": prob, "seen": seen, "used": used, "rate": rate, "hist": hist, "part": part, "sigma": prob.info.get("war_sigma", modelo.PRIOR["war_sigma"]), "aim": {}, "levels": {},
+             "fixed_use": CWL_USE if L.get("cwl", True) and CWL_USE else None}
     for c in L["clans"]:
         model["aim"][c["tag"]], model["levels"][c["tag"]] = _clan_habits(L, model, c["tag"])
     return model
@@ -361,14 +379,20 @@ def _clan_habits(L, model, tag):
 
 
 def use_prob(model, clan, tag, inactive=()):
-    """Probabilidad de que una cuenta ataque: lo de esta liga pesa entero y lo anterior según lo reciente que sea."""
+    """Probabilidad de que una cuenta ataque: las veces que atacó en sus 10 últimas participaciones, de liga o de guerra
+    normal. No cuenta como participación una guerra normal sin atacar en la que su espejo y lo de debajo ya tenían pleno."""
     if tag in inactive:
         return 0.0
     if "use" in model:           # previsión ya guardada: no se vuelve a calcular
         return model["use"].get(tag, modelo.PRIOR["use"])
-    n, u = model["seen"].get((clan, tag), 0), model["used"].get((clan, tag), 0)
-    hu, hn = model["hist"].get(tag, (0.0, 0.0))
-    return (u + hu + model["rate"][clan] * USE_PRIOR_WEIGHT) / (n + hn + USE_PRIOR_WEIGHT)
+    if tag in (model.get("sure") or ()):
+        return SURE_USE
+    if model.get("fixed_use") is not None:      # asistencia fija en liga, si se configura
+        return model["fixed_use"]
+    x, n = (model.get("part") or {}).get(tag, (0, 0))
+    if n:                        # atacó X de sus N (hasta 10) últimas participaciones: X/N
+        return x / n
+    return model["rate"][clan]   # sin historial: lo que ataca su clan
 
 
 def auto_inactive(L, tag):
@@ -422,7 +446,8 @@ def _prep_side(model, me, ot, size, live, inactive=None, force=None, plan_=None,
                 for b in bases:
                     d = prob.dist(m, b, fresh=fresh, cwl=cwl, size=size, shift=shift * sigma)
                     c0, c1, c2 = d[0], d[0] + d[1], d[0] + d[1] + d[2]
-                    row.append(((c0, c1, c2), tuple(sum(d[k] * max(0, k - x) for k in range(4)) for x in range(4)), d[3]))
+                    pc = prob.pct_of(m, b) if hasattr(prob, "pct_of") else tuple(prob.pct.get(s, 0) for s in range(4))
+                    row.append(((c0, c1, c2), tuple(sum(d[k] * max(0, k - x) for k in range(4)) for x in range(4)), d[3], pc))
                 rows.append(row)
             table[(s, fresh)] = rows
     route = None
@@ -435,14 +460,15 @@ def _prep_side(model, me, ot, size, live, inactive=None, force=None, plan_=None,
             if free.get(a["a_tag"]) and a["b_tag"] in index:
                 route[free[a["a_tag"]].pop(0)] = index[a["b_tag"]]
     return {"probs": [p for _, p in pending_], "table": table, "best": best, "pcts": pcts, "ths": [b["th"] for b in bases], "aim": model["aim"].get(clan, .6), "pct": prob.pct, "route": route,
-            "touched": [x > 0 for x in pcts], "n": len(bases) or 1, "positions": [b.get("pos") or 0 for b in bases], "own": [m.get("pos") or 0 for m, _ in pending_]}
+            "touched": [x > 0 for x in pcts], "n": len(bases) or 1, "positions": [b.get("pos") or 0 for b in bases], "own": [m.get("pos") or 0 for m, _ in pending_],
+            "who": [m["tag"] for m, _ in pending_], "btags": [b["tag"] for b in bases]}
 
 
-def _roll(P, rng):
+def _roll(P, rng, log=None):
     """Una tirada de un bando. Cada cuenta va a la aldea más alta donde alcanza la puntería de su clan."""
     table, best, pcts, touched = P["table"], list(P["best"]), list(P["pcts"]), list(P["touched"])
     day = rng.randrange(len(SHIFTS))
-    ths, aim, pct_of, route = P["ths"], P["aim"], P["pct"], P["route"]
+    ths, aim, route = P["ths"], P["aim"], P["route"]
     fresh_t, used_t = table[(day, True)], table[(day, False)]
     order = range(len(P["probs"]))
 
@@ -450,7 +476,7 @@ def _roll(P, rng):
         if rng.random() >= P["probs"][i]:
             continue
         pick = route.get(i) if route is not None else None
-        if route is not None and pick is None:
+        if route is not None and pick is None and not P.get("fill"):
             continue                         # con plan, quien no tiene aldea no ataca: cada aldea recibe un solo ataque
         if pick is None or best[pick] >= 3:
             top, pick, safe, safe_th = 0.0, None, None, -1
@@ -468,14 +494,53 @@ def _roll(P, rng):
                 pick = safe
         if pick is None:
             continue
-        c = (used_t if touched[pick] else fresh_t)[i][pick][0]
+        cell = (used_t if touched[pick] else fresh_t)[i][pick]
+        c = cell[0]
         r = rng.random()
         s = 0 if r < c[0] else 1 if r < c[1] else 2 if r < c[2] else 3
         touched[pick] = True
         if s > best[pick]:
             best[pick] = s
-        pcts[pick] = max(pcts[pick], pct_of[s])
+        pcts[pick] = max(pcts[pick], cell[3][s])        # la destrucción que suele dejar esa cuenta contra esa aldea
+        if log is not None:
+            log["atk"].append((i, pick, s, cell[3][s]))
+    if log is not None:
+        log["end"].append((tuple(best), tuple(pcts)))
+        log["n"] += 1
     return sum(best), sum(pcts) / P["n"]
+
+
+def _expected(P, log):
+    """Lo que pasa de verdad en las tiradas (las mismas que dan el % de victoria): de cada cuenta, cuántas veces ataca,
+    adónde va más y qué saca; de cada aldea, con cuántas estrellas y qué destrucción acaba. Es lo esperado, no lo mejor."""
+    n = max(log["n"], 1)
+    atk = {}
+    for i, j, st, pc in log["atk"]:
+        t = P["who"][i]
+        x = atk.setdefault(t, {"n": 0, "stars": 0.0, "pct": 0.0, "p3": 0, "to": {}})
+        x["n"] += 1
+        x["stars"] += st
+        x["pct"] += pc
+        x["p3"] += st == 3
+        x["to"][P["btags"][j]] = x["to"].get(P["btags"][j], 0) + 1
+    slots = {}
+    for t in P["who"]:
+        slots[t] = slots.get(t, 0) + 1
+    out_a = {}
+    for t, k in slots.items():
+        x = atk.get(t)
+        if not x:
+            out_a[t] = {"p_att": 0.0, "per": k}
+            continue
+        top = max(x["to"].items(), key=lambda kv: kv[1])
+        out_a[t] = {"p_att": round(min(1.0, x["n"] / (n * k)), 3), "per": k, "stars": round(x["stars"] / x["n"], 2), "pct": round(x["pct"] / x["n"], 1),
+                    "p3": round(x["p3"] / x["n"], 3), "to": top[0], "to_share": round(top[1] / x["n"], 3), "exp": round(x["stars"] / n, 2)}
+    out_b = {}
+    for j, t in enumerate(P["btags"]):
+        b = [e[0][j] for e in log["end"]]
+        p = [e[1][j] for e in log["end"]]
+        out_b[t] = {"stars": round(sum(b) / n, 2), "p3": round(sum(x == 3 for x in b) / n, 3), "pct": round(sum(p) / n, 1), "p0": round(sum(x == 0 for x in b) / n, 3)}
+    return {"atk": out_a, "base": out_b}
 
 
 def _left(L, g):
@@ -486,7 +551,7 @@ def _left(L, g):
     return max(0.0, min(1.0, 1 - (modelo._ts(end) - now) / 86400))
 
 
-def _sim_games(L, model, games, rng, n, us=None, inactive=(), force=None, plans=None, tick=None):
+def _sim_games(L, model, games, rng, n, us=None, inactive=(), force=None, plans=None, tick=None, detail=None, scen=None):
     out = []
     for i, g in enumerate(games):
         if tick:
@@ -495,9 +560,19 @@ def _sim_games(L, model, games, rng, n, us=None, inactive=(), force=None, plans=
         live = g["state"] == "inWar"
         size = (g.get("war") or {}).get("size") or L["size"]
         left = _left(L, g) if live else 0
-        pa = _prep_side(model, a, b, size, live, inactive if g["a"] == us else None, force if g["a"] == us else None, (plans or {}).get(_key(g)) if g["a"] == us else None, left)
-        pb = _prep_side(model, b, a, size, live, inactive if g["b"] == us else None, force if g["b"] == us else None, (plans or {}).get(_key(g)) if g["b"] == us else None, left)
-        out.append([_roll(pa, rng) + _roll(pb, rng) for _ in range(n)])
+        if scen:             # escenario: cada lado con su asistencia (force) y su reparto óptimo; todos atacan
+            pa = _prep_side(model, a, b, size, live, None, scen["force"], scen["routes"].get((_key(g), g["a"])), left)
+            pb = _prep_side(model, b, a, size, live, None, scen["force"], scen["routes"].get((_key(g), g["b"])), left)
+            pa["fill"] = pb["fill"] = True
+        else:
+            pa = _prep_side(model, a, b, size, live, inactive if g["a"] == us else None, force if g["a"] == us else None, (plans or {}).get(_key(g)) if g["a"] == us else None, left)
+            pb = _prep_side(model, b, a, size, live, inactive if g["b"] == us else None, force if g["b"] == us else None, (plans or {}).get(_key(g)) if g["b"] == us else None, left)
+        if detail is not None and us in (g["a"], g["b"]):       # las guerras del clan: además, qué hace cada uno
+            la, lb = {"atk": [], "end": [], "n": 0}, {"atk": [], "end": [], "n": 0}
+            out.append([_roll(pa, rng, la) + _roll(pb, rng, lb) for _ in range(n)])
+            detail[_key(g)] = {g["a"]: _expected(pa, la), g["b"]: _expected(pb, lb)}
+        else:
+            out.append([_roll(pa, rng) + _roll(pb, rng) for _ in range(n)])
     return out
 
 
@@ -505,13 +580,58 @@ def _key(g):
     return f"{g['a']}|{g['b']}"
 
 
-def simulate(L, model, rng, inactive=(), force=None, game_sims=GAME_SIMS, season_sims=SEASON_SIMS, plans=None, tick=None):
+def opt_route(L, model, game, tag):
+    """Reparto de un clan en una guerra que más estrellas suma (cada aldea, un ataque): «de la forma más óptima».
+    Mismo cálculo para todos los clanes. Con la guerra en juego, solo los ataques que quedan."""
+    me = _members(L, game, tag)
+    rival = game["b"] if game["a"] == tag else game["a"]
+    ot = _members(L, game, rival)
+    live = game["state"] == "inWar"
+    attackers = []
+    for m in me["members"]:
+        hit = [a["def"] for a in m["atk"]] if live else []
+        attackers += [{**m, "hit": hit} for _ in range(L.get("per", 1) - len(hit))]
+    attackers.sort(key=lambda a: a.get("pos") or 99)
+    bases = sorted(_base_state(me, ot, live), key=lambda b: b.get("pos") or 99)
+    if not attackers or not bases:
+        return []
+    size = (game.get("war") or {}).get("size") or L["size"]
+    dist = planner.grid(model["prob"], attackers, bases, size, L.get("cwl", True))
+    p = planner.optimize(attackers, bases, dist, up=True, goal="stars")
+    return [{"a_tag": attackers[i]["tag"], "b_tag": bases[j]["tag"]} for i, j in p.items()]
+
+
+def league_use(L):
+    """Probabilidad de atacar con lo visto en esta liga: (rondas − rondas alineado sin atacar) / rondas.
+    Ej.: 7 rondas y 2 fallos, 5/7; con 6 fallos, 1/7. Sin fallos, 1."""
+    total = max(L.get("rounds_total") or 7, 1)
+    miss = {}
+    for w in ended(L):
+        for sd in (w["a"], w["b"]):
+            for m in sd["members"]:
+                miss[m["tag"]] = miss.get(m["tag"], 0) + (0 if m["atk"] else 1)
+    tags = {m["tag"] for c in L["clans"] for m in c["roster"]} | set(miss)
+    return {t: max(0.0, (total - miss.get(t, 0)) / total) for t in tags}, miss
+
+
+def scenario(L, model, rng, tag, force, n_games=GAME_SIMS, n_season=SEASON_SIMS, tick=None):
+    """Una liga simulada entera con todos los clanes repartiendo de forma óptima y la asistencia dada. Devuelve la
+    simulación, los días del clan (con el mapa esperado) y lo general (% de victoria, puesto…)."""
+    routes = {}
+    for g in pending(L):
+        for side in (g["a"], g["b"]):
+            routes[(_key(g), side)] = opt_route(L, model, g, side)
+    return simulate(L, model, rng, force=force, game_sims=n_games, season_sims=n_season, tick=tick, scen={"force": force, "routes": routes})
+
+
+def simulate(L, model, rng, inactive=(), force=None, game_sims=GAME_SIMS, season_sims=SEASON_SIMS, plans=None, tick=None, scen=None):
     """Reparte el final de la liga miles de veces. Las guerras son independientes: se simulan una vez y se combinan."""
     us = L["us"]
     games = pending(L)
     table = {x["tag"]: x for x in standings(L)}
     tags = list(table)
-    samples = _sim_games(L, model, games, rng, game_sims, us, inactive, force, plans, tick)
+    detail = {} if (force is None and plans is None) or scen else None      # lo esperado de cada jugador
+    samples = _sim_games(L, model, games, rng, game_sims, us, inactive, force, plans, tick, detail, scen)
     finals = {t: [] for t in tags}
     ranks = {t: [0] * (len(tags) + 1) for t in tags}
     wins = [[0, 0] for _ in games]
@@ -534,7 +654,7 @@ def simulate(L, model, rng, inactive=(), force=None, game_sims=GAME_SIMS, season
         for r, t in enumerate(order, 1):
             ranks[t][r] += 1
             finals[t].append(s[t])
-    res = {"games": [], "finals": {}, "ranks": {}, "sims": season_sims}
+    res = {"games": [], "finals": {}, "ranks": {}, "sims": season_sims, "detail": detail or {}}
     for i, g in enumerate(games):
         xs = [r[0] for r in samples[i]]
         ys = [r[2] for r in samples[i]]
@@ -657,7 +777,7 @@ def rival_stars(L, model, game, me, ot, size, live, seed):
 
 
 # ---------------- qué hace falta ----------------
-def needs(L, model, sim, tag, inactive, bounds, zones, plans):
+def needs(L, model, sim, tag, inactive, bounds, zones, plans, alt=None):
     """Para cada puesto: a quién hay que superar, cuántas estrellas hacen falta y qué se puede permitir."""
     table = {x["tag"]: x for x in standings(L)}
     nm = names(L)
@@ -686,7 +806,7 @@ def needs(L, model, sim, tag, inactive, bounds, zones, plans):
     base = won + WIN_BONUS * can_win
     rows = []
     for p in range(1, len(table) + 1):
-        row = {"pos": p, "prob": round(sum(sim["ranks"][tag][:p]), 4), **_status(bounds, p, sum(sim["ranks"][tag][:p]))}
+        row = {"pos": p, "prob": round(sum(sim["ranks"][tag][:p]), 4), **_status(bounds, p, sum(sim["ranks"][tag][:p]), sum(alt["ranks"][tag][:p]) if alt else None)}
         if p <= len(others):
             blocker = others[p - 1]
             f = sim["finals"][blocker]
@@ -710,15 +830,17 @@ def needs(L, model, sim, tag, inactive, bounds, zones, plans):
     return {"rows": rows, "wars": ceilings, "max": max_, "real": real, "expected": round(expected, 1), "base": base, "can_win": can_win, "others": others}
 
 
-def _status(bounds, p, prob):
-    """Asegurado o descartado por matemáticas si no hay otra; si la simulación no lo ve ni en un caso entre 200, en la práctica."""
+def _status(bounds, p, prob, alt=None):
+    """Asegurado o descartado por matemáticas si no hay otra; si la simulación no lo ve ni en un caso entre 200, en la práctica.
+    Con `alt` (si atacan todos), «en la práctica» solo si lo dicen las dos simulaciones."""
+    lo, hi = (prob, prob) if alt is None else (min(prob, alt), max(prob, alt))
     if bounds[1] <= p:
         return {"status": "asegurado", "basis": "matematica"}
     if bounds[0] > p:
         return {"status": "descartado", "basis": "matematica"}
-    if prob >= 1 - PRACTICAL:
+    if lo >= 1 - PRACTICAL:
         return {"status": "asegurado", "basis": "practica"}
-    if prob <= PRACTICAL:
+    if hi <= PRACTICAL:
         return {"status": "descartado", "basis": "practica"}
     return {"status": "posible", "basis": "simulacion"}
 
@@ -785,7 +907,7 @@ def bench(L, model, tag, inactive, sim, plans=None):
                     th_now[m["tag"]] = m["th"]
     for m in roster:
         n, u = model["seen"].get((tag, m["tag"]), 0), model["used"].get((tag, m["tag"]), 0)
-        usage.append({"tag": m["tag"], "name": m["name"], "th": th_now.get(m["tag"], m["th"]), "wars": n, "used": u, "inactive": m["tag"] in inactive, "auto": m["tag"] in auto,
+        usage.append({"tag": m["tag"], "name": m["name"], "th": th_now.get(m["tag"], m["th"]), "wars": n, "used": u, "inactive": m["tag"] in inactive, "auto": m["tag"] in auto, "sure": m["tag"] in (model.get("sure") or ()),
                       "p": round(use_prob(model, tag, m["tag"], inactive), 2)})
     usage.sort(key=lambda m: -m["th"])
     out = {"roster": usage, "size": L["size"], "spare": max(0, len(roster) - L["size"]), "rounds": []}
@@ -1025,6 +1147,7 @@ def build(L, cfg=None, hist=None, seed=None, data=None, progress=None):
     inactive = (set(auto) - forced_yes) | forced_no
     on("modelo")
     model = fit(L, rng, data, on=lambda f, d=None: on("modelo", f, d))
+    model["sure"] = forced_yes
     hp = model["prob"].info.get("hp")
     games_ = pending(L)
     mine = [g for g in games_ if tag in (g["a"], g["b"])]
@@ -1035,16 +1158,21 @@ def build(L, cfg=None, hist=None, seed=None, data=None, progress=None):
 
     def sim_tick(a, b, what):
         return lambda i, k: on("sim", a + (b - a) * i / max(k, 1), f"{what}: guerra {i + 1} de {k}")
-    sim = simulate(L, model, rng, inactive, tick=sim_tick(0, .5, "con sus hábitos"))
+    clan_of = {m["tag"]: c["tag"] for c in L["clans"] for m in c["roster"]}
+    for w in L["wars"]:
+        for sd in (w["a"], w["b"]):
+            clan_of.update({m["tag"]: sd["tag"] for m in sd["members"]})
+    part = {t: use_prob(model, c, t, inactive if c == tag else ()) for t, c in clan_of.items()}
+    sim = scenario(L, model, rng, tag, part, tick=sim_tick(0, .5, "según su participación"))
+    s_all = scenario(L, model, rng, tag, {t: 1.0 for t in clan_of}, tick=sim_tick(.5, .7, "si atacan todos"))
     bounds = {c["tag"]: rank_bounds(L, c["tag"], inactive if c["tag"] == tag else ()) for c in L["clans"]}
     table = standings(L)
     tiers = _labels(list(model["levels"].values()))
     skill = lambda x: {"facil": "Alto", "media": "Medio", "dificil": "Bajo"}[tiers(x)]
     force = {m["tag"]: 1.0 for m in next(c for c in L["clans"] if c["tag"] == tag)["roster"] if m["tag"] not in inactive}
-    all_in = simulate(L, model, rng, inactive, force, game_sims=GAME_SIMS // 2, season_sims=SEASON_SIMS // 2, tick=sim_tick(.5, .7, "si atacan todos"))
     routes = {k: p["assign"] for k, p in plans.items()}
     with_plan = simulate(L, model, rng, inactive, force, game_sims=GAME_SIMS // 2, season_sims=SEASON_SIMS // 2, plans=routes, tick=sim_tick(.7, 1, "siguiendo el plan"))
-    need = needs(L, model, sim, tag, inactive, bounds[tag], zones, plans)
+    need = needs(L, model, sim, tag, inactive, bounds[tag], zones, plans, s_all)
     hist = dict(hist or {})
     errs = hist.pop("_bt", None)
     played = sorted({w["round"] for w in ended(L)})
@@ -1063,7 +1191,7 @@ def build(L, cfg=None, hist=None, seed=None, data=None, progress=None):
         t = x["tag"]
         rows.append({**x, "best": bounds[t][0], "worst": bounds[t][1], "mean": sim["finals"][t]["mean"], "lo": sim["finals"][t]["lo"], "hi": sim["finals"][t]["hi"],
                      "ranks": [round(v, 4) for v in sim["ranks"][t]], "level": model["levels"][t], "level_name": skill(model["levels"][t]), "us": t == tag, **clan_stats(L, t),
-                     "defended": _conceded(L, t), "zone": _zone(zones, n, x["rank"]), **_range(sim["ranks"][t], bounds[t])})
+                     "defended": _conceded(L, t), "zone": _zone(zones, n, x["rank"]), **_range(sim["ranks"][t], bounds[t], s_all["ranks"][t])})
     eases = {}
     for g in games_:     # la dificultad se mide con el reparto de esta liga
         eases[(_key(g), "a")], eases[(_key(g), "b")] = ease(L, model, g, g["a"]), ease(L, model, g, g["b"])
@@ -1081,14 +1209,30 @@ def build(L, cfg=None, hist=None, seed=None, data=None, progress=None):
         out_plans.append({"round": g["round"], "state": g["state"], "rival": rival, "rival_name": nm[rival], "deduced": bool(g.get("deduced")), "known": g["war"] is not None, **p})
     info = {k: v for k, v in model["prob"].info.items()}
     hist["_bt"] = errs
-    days = war_days(L, sim, out_plans, tag, model, inactive)
+    scen = {"todos": _scen_out(L, s_all, out_plans, tag, model, zones, standings(L), sim)}
+    if ended(L):                       # con la liga en marcha: la asistencia de esta liga y nada más
+        on("sim", 1, "con la participación de esta liga")
+        use, miss = league_use(L)
+        s_now = scenario(L, model, rng, tag, use)
+        scen["liga"] = _scen_out(L, s_now, out_plans, tag, model, zones, standings(L), sim)
+        who = {m["tag"]: (m["name"], c["tag"]) for c in L["clans"] for m in c["roster"]}
+        for w in L["wars"]:
+            for sd in (w["a"], w["b"]):
+                who.update({m["tag"]: (m["name"], sd["tag"]) for m in sd["members"]})
+        scen["liga"]["use"] = sorted(({"name": who.get(t, (t, None))[0], "clan": nm.get(who.get(t, (t, None))[1], ""), "us": who.get(t, (t, None))[1] == tag,
+                                       "missed": miss[t], "p": round(p, 3)} for t, p in use.items() if miss.get(t)), key=lambda x: (not x["us"], x["p"]))
+    scen["part"] = _scen_out(L, sim, out_plans, tag, model, zones, standings(L), sim)
+    scen["part"]["use"] = part_list(L, model, part, clan_of, tag, nm)
+    scen["part"]["clans"] = part_clans(L, part, tag, nm)
+    scen = {k: scen[k] for k in ("todos", "part", "liga") if k in scen}
+    days = scen["todos"]["days"]
     return {"state": _phase(L), "season": L["season"], "league": L.get("league"), "size": L["size"], "rounds_total": L["rounds_total"],
             "rounds_done": max([w["round"] for w in ended(L)], default=0), "us": tag, "us_name": nm[tag], "clans": n,
             "zones": zones, "table": rows, "games": games, "needs": need, "bench": bench(L, model, tag, inactive, sim, plans), "log": log, "plans": out_plans,
-            "bounds": bounds[tag], "ranks": [round(v, 4) for v in ranks], "ranks_all": [round(v, 4) for v in all_in["ranks"][tag]], "ranks_plan": [round(v, 4) for v in with_plan["ranks"][tag]],
+            "bounds": bounds[tag], "ranks": [round(v, 4) for v in ranks], "ranks_all": scen["todos"]["ranks"], "ranks_plan": [round(v, 4) for v in with_plan["ranks"][tag]],
             "inactive": sorted(_name_of(L, t) for t in inactive), "inactive_auto": {_name_of(L, t): v for t, v in auto.items() if t in inactive},
             "backtest": bt, "hist": hist, "attacks": len(attacks_of(L)), "model": info,
-            "days": days, "forecast": forecast(days, ranks, zones, rows, tag), "cover": history_cover(L, data)}
+            "days": days, "forecast": scen["todos"]["forecast"], "scen": scen, "cover": history_cover(L, data)}
 
 
 def _hits(side, other):
@@ -1099,59 +1243,54 @@ def _hits(side, other):
             for m in side["members"]}
 
 
-def _planned(p):
-    """Ataques del plan por cuenta atacante y por aldea atacada."""
-    by_a, by_b = {}, {}
-    for x in (p or {}).get("assign") or []:
-        by_a.setdefault(x["a_tag"], []).append({"real": False, "tag": x["b_tag"], "pos": x["b_pos"], "name": x["b"], "th": x["b_th"], "stars": x.get("e", x["stars"]),
-                                                "final": x["stars"], "pct": x.get("pct"), "p3": x["p3"], "tier": x.get("tier")})
-        by_b.setdefault(x["b_tag"], []).append({"real": False, "tag": x["a_tag"], "pos": x["a_pos"], "name": x["a"], "th": x["a_th"], "stars": x.get("e", x["stars"]),
-                                                "final": x["stars"], "pct": x.get("pct"), "p3": x["p3"], "tier": x.get("tier")})
-    return by_a, by_b
-
-
-def _map_side(side, other, plan_me, plan_them):
-    """Cada cuenta de un lado: lo que hace (o se espera que haga) y lo que le hacen (o se espera que le hagan)."""
+def _map_side(side, other, exp_me, exp_other, part=None):
+    """Cada cuenta de un lado: sus ataques hechos y lo esperado del que le queda (de las simulaciones: si ataca, adónde
+    suele ir y qué saca), y lo que recibe su aldea: los ataques ya hechos y con cuántas estrellas se espera que acabe."""
     made, got = _hits(side, other), _hits(other, side)
+    where = {m["tag"]: m for m in other["members"]}
     recv = {}
-    for hits in got.values():
-        for h in hits:
-            recv.setdefault(h["tag"], [])
     for m in other["members"]:
         for h in got[m["tag"]]:
-            recv[h["tag"]].append({**h, "tag": m["tag"], "pos": m["pos"], "name": m["name"], "th": m["th"]})
-    p_make, _ = _planned(plan_me)
-    _, p_take = _planned(plan_them)
+            recv.setdefault(h["tag"], []).append({**h, "tag": m["tag"], "pos": m["pos"], "name": m["name"], "th": m["th"]})
+    A, Bx = (exp_me or {}).get("atk", {}), (exp_other or {}).get("base", {})
     out = []
     for m in sorted(side["members"], key=lambda m: m["pos"]):
-        make = made[m["tag"]] + p_make.get(m["tag"], [])
-        take = recv.get(m["tag"], []) + p_take.get(m["tag"], [])
-        real_best = max([h["stars"] for h in take if h["real"]], default=None)
-        plan_best = max([h["final"] for h in take if not h["real"]], default=None)
-        out.append({"tag": m["tag"], "name": m["name"], "th": m["th"], "pos": m["pos"], "make": make, "take": take,
-                    "make_exp": round(sum(h["stars"] for h in make), 2) if make else None,
-                    "make_pct": round(sum(h["pct"] or 0 for h in make) / len(make), 1) if make else None,
-                    "take_exp": round(max(x for x in (real_best, plan_best) if x is not None), 2) if take else None,
-                    "take_real": real_best})
+        make = list(made[m["tag"]])
+        e = A.get(m["tag"])
+        if e and e.get("p_att", 0) > 0:
+            b = where.get(e["to"], {})
+            make.append({"real": False, "tag": e["to"], "pos": b.get("pos"), "name": b.get("name"), "th": b.get("th"), "stars": e["stars"], "pct": e["pct"], "p3": e["p3"],
+                         "p_att": e["p_att"], "share": e["to_share"], "left": e["per"]})
+        elif e:
+            make.append({"real": False, "none": True, "p_att": 0.0, "left": e["per"]})
+        take = recv.get(m["tag"], [])
+        bx = Bx.get(m["tag"])
+        real_stars = sum(h["stars"] for h in made[m["tag"]])
+        out.append({"tag": m["tag"], "name": m["name"], "th": m["th"], "pos": m["pos"], "make": make, "take": take, "take_exp": bx, "part": (part or {}).get(m["tag"]),
+                    "make_exp": round(real_stars + (e or {}).get("exp", 0.0), 2) if (made[m["tag"]] or e) else None,
+                    "take_real": max([h["stars"] for h in take], default=None)})
     return out
 
 
 def war_days(L, sim, plans, tag, model=None, inactive=()):
     """Un día por guerra del clan: el resultado si ya se jugó y, si no, el % de ganarla, el marcador esperado y qué se
-    espera de cada cuenta de los dos lados: estrellas que hará y estrellas que le harán (su mapa)."""
+    espera de cada cuenta de los dos lados (estrellas que hará y con cuántas acabará su aldea), sacado de las mismas
+    simulaciones que dan el % de victoria: lo más probable según sus costumbres, sea bueno o malo."""
     nm = names(L)
+    pt = (model or {}).get("part") or {}
     days = []
     for w in ended(L):
         if tag not in (w["a"]["tag"], w["b"]["tag"]):
             continue
         me, ot = (w["a"], w["b"]) if w["a"]["tag"] == tag else (w["b"], w["a"])
         r = war_result(me, ot)
-        days.append({"round": w["round"], "state": "warEnded", "date": _date(w.get("end")), "rival": ot["tag"], "rival_name": nm.get(ot["tag"], ot["name"]),
+        days.append({"round": w["round"], "state": "warEnded", "size": w.get("size") or len(me["members"]) or L["size"], "date": _date(w.get("end")), "rival": ot["tag"], "rival_name": nm.get(ot["tag"], ot["name"]),
                      "result": "win" if r > 0 else "lose" if r < 0 else "tie", "win": 1.0 if r > 0 else 0.0,
                      "us": {"stars": me["stars"], "pct": round(me["pct"], 1), "attacks": me["attacks"]}, "them": {"stars": ot["stars"], "pct": round(ot["pct"], 1), "attacks": ot["attacks"]},
-                     "players": _map_side(me, ot, None, None), "rivals": _map_side(ot, me, None, None)})
+                     "players": _map_side(me, ot, None, None, pt), "rivals": _map_side(ot, me, None, None, pt)})
     by_key = {(p["round"], p["rival"]): p for p in plans}
     games = pending(L)
+    detail = sim.get("detail") or {}
     for g in sim["games"]:
         if tag not in (g["a"], g["b"]):
             continue
@@ -1162,20 +1301,15 @@ def war_days(L, sim, plans, tag, model=None, inactive=()):
         if game["state"] != "inWar":       # en preparación o sin jugar, los ataques de la alineación no cuentan
             me, ot = {**me, "members": [{**m, "atk": []} for m in me["members"]]}, {**ot, "members": [{**m, "atk": []} for m in ot["members"]]}
         p = by_key.get((g["round"], rival)) or {}
-        theirs = None
-        if model is not None:
-            try:
-                theirs = war_plan(L, model, game, rival)
-            except Exception:      # noqa: BLE001 — sin plan del rival el mapa sale solo con lo nuestro
-                theirs = None
-        days.append({"round": g["round"], "state": g["state"], "deduced": bool(g.get("deduced")), "known": game["war"] is not None,
+        ex = detail.get(_key(g)) or {}
+        days.append({"round": g["round"], "state": g["state"], "size": (game.get("war") or {}).get("size") or L["size"], "deduced": bool(g.get("deduced")), "known": game["war"] is not None,
                      "date": _date(game.get("end")), "rival": rival, "rival_name": nm[rival],
                      "win": round(g["win_a" if a else "win_b"], 4), "lose": round(g["win_b" if a else "win_a"], 4),
                      "us": _cur(L, g, "a" if a else "b"), "them": _cur(L, g, "b" if a else "a"),
                      "exp": {"us": g["ax" if a else "bx"], "them": g["bx" if a else "ax"], "us_lo": g["alo" if a else "blo"], "us_hi": g["ahi" if a else "bhi"],
                              "them_lo": g["blo" if a else "alo"], "them_hi": g["bhi" if a else "ahi"], "us_pct": g["ap" if a else "bp"], "them_pct": g["bp" if a else "ap"]},
                      "plan_win": p.get("win"), "plan_final": p.get("final"), "matrix": p.get("matrix"),
-                     "players": _map_side(me, ot, p, theirs), "rivals": _map_side(ot, me, theirs, p)})
+                     "players": _map_side(me, ot, ex.get(tag), ex.get(rival), pt), "rivals": _map_side(ot, me, ex.get(rival), ex.get(tag), pt)})
     days.sort(key=lambda d: (d["round"] is None, d["round"] or 0, d["rival_name"]))
     return days
 
@@ -1215,6 +1349,34 @@ def forecast(days, ranks, zones, table, tag):
             "first": round(ranks[0], 4) if ranks else None,
             "promote": round(sum(ranks[:zones["promote"]]), 4) if zones.get("promote") else None,
             "demote": round(sum(ranks[n - zones["demote"]:]), 4) if zones.get("demote") else None}
+
+
+def part_list(L, model, part, clan_of, tag, nm):
+    """Cada cuenta de la liga con sus X/N últimas participaciones y la probabilidad de atacar que sale de ahí."""
+    names_ = {m["tag"]: m["name"] for c in L["clans"] for m in c["roster"]}
+    out = []
+    for t, c in clan_of.items():
+        x, n = (model.get("part") or {}).get(t, (0, 0))
+        out.append({"name": names_.get(t, t), "clan": nm.get(c, ""), "us": c == tag, "x": x, "n": n, "p": round(part[t], 3)})
+    return sorted(out, key=lambda r: (not r["us"], r["clan"], r["p"]))
+
+
+def part_clans(L, part, tag, nm):
+    """Lo que se espera que ataque cada clan: media de su última alineación (o de su lista) y cuántas cuentas flojean."""
+    out = []
+    for c in L["clans"]:
+        side = last_side(L, c["tag"])
+        tags = [m["tag"] for m in (side["members"] if side and side.get("members") else c["roster"][:L["size"]])]
+        ps = [part.get(t, 1.0) for t in tags]
+        out.append({"name": nm[c["tag"]], "us": c["tag"] == tag, "p": round(sum(ps) / len(ps), 3) if ps else None, "low": sum(p < .5 for p in ps), "n": len(ps)})
+    return sorted(out, key=lambda r: -(r["p"] or 0))
+
+
+def _scen_out(L, s, plans, tag, model, zones, table, base_sim):
+    """Días (con el mapa de lo esperado) y resumen de un escenario. El margen de estrellas sale de sus propias tiradas."""
+    days = war_days(L, s, plans, tag, model)
+    rows = [{**x, **s["finals"][x["tag"]]} for x in table]
+    return {"days": days, "ranks": [round(v, 4) for v in s["ranks"][tag]], "forecast": forecast(days, s["ranks"][tag], zones, rows, tag)}
 
 
 def _game_of(L, g):
@@ -1271,8 +1433,8 @@ def _labels(values):
     return lambda x: "facil" if x >= hi else "media" if x >= lo else "dificil"
 
 
-def _range(ranks, bounds):
-    seen = [i + 1 for i, v in enumerate(ranks) if v > PRACTICAL]
+def _range(ranks, bounds, alt=None):
+    seen = [i + 1 for i, v in enumerate(ranks) if v > PRACTICAL or (alt and alt[i] > PRACTICAL)]
     if not seen:
         return {"from": bounds[0], "to": bounds[1]}
     return {"from": max(min(seen), bounds[0]), "to": min(max(seen), bounds[1])}

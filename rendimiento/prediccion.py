@@ -72,7 +72,7 @@ def _play(a, b, rng, n=SIMS):
             "us_pct": round(statistics.mean(r[1] for r in runs), 1), "them_pct": round(statistics.mean(r[3] for r in runs), 1)}
 
 
-def forecast(war, us, data, seed=0, inactive=()):
+def forecast(war, us, data, seed=0, inactive=(), sure=()):
     """Previsión de una guerra con lo sabido antes de empezar. Devuelve lo necesario para seguirla sin volver a entrenar."""
     start = _start(war)
     known = {**data, "rows": [r for r in data["rows"] if r["end"] <= start], "usage": [u for u in data.get("usage") or [] if u["end"] <= start]}
@@ -80,6 +80,7 @@ def forecast(war, us, data, seed=0, inactive=()):
     L = mini(w, us, start)
     rng = random.Random(seed)
     model = liga.fit(L, rng, known, light=True)
+    model["sure"] = set(sure)
     prob = model["prob"]
     model["sigma"] = data.get("sigma") or modelo.PRIOR["war_sigma"]
     sides = (w["a"], w["b"])
@@ -95,6 +96,8 @@ def forecast(war, us, data, seed=0, inactive=()):
             "use": {m["tag"]: round(liga.use_prob(model, s["tag"], m["tag"], inactive if s["tag"] == us else ()), 3) for s in sides for m in s["members"]},
             "a": [m["tag"] for m in x], "b": [m["tag"] for m in y], "ab": [[round(prob.eta(m, d, True, cwl, size), 3) for d in y] for m in x], "ba": [[round(prob.eta(m, d, True, cwl, size), 3) for d in x] for m in y],
             "ua": pick(prob.ua), "ud": pick(prob.ud), "form_a": pick(prob.form_a), "form_d": pick(prob.form_d), "recent_a": {t: prob.recent_a[t] for t in tags if t in prob.recent_a}, "recent_d": {t: prob.recent_d[t] for t in tags if t in prob.recent_d}, "hist_a": {t: prob.hist_a[t] for t in tags if t in prob.hist_a}, "hist_d": {t: prob.hist_d[t] for t in tags if t in prob.hist_d},
+            "pab": [[[round(v, 1) for v in prob.pct_of(m, d)] for d in y] for m in x] if hasattr(prob, "pct_of") else None,
+            "pba": [[[round(v, 1) for v in prob.pct_of(m, d)] for d in x] for m in y] if hasattr(prob, "pct_of") else None,
             "rows": len(known["rows"]), "made": start, "before": _play(a, b, rng)}
 
 
@@ -108,7 +111,14 @@ class Frozen:
         self.hist_a, self.hist_d = s.get("hist_a") or {}, s.get("hist_d") or {}     # solo para explicar el %: ya va dentro de ab/ba
         self.eta_ = {(a, b): s["ab"][i][j] for i, a in enumerate(s["a"]) for j, b in enumerate(s["b"])}
         self.eta_.update({(b, a): s["ba"][j][i] for i, a in enumerate(s["a"]) for j, b in enumerate(s["b"])})
+        self.pct_ = {}
+        if s.get("pab"):            # destrucción de cada pareja (las previsiones viejas no la tienen: van con la media)
+            self.pct_ = {(a, b): tuple(s["pab"][i][j]) for i, a in enumerate(s["a"]) for j, b in enumerate(s["b"])}
+            self.pct_.update({(b, a): tuple(s["pba"][j][i]) for i, a in enumerate(s["a"]) for j, b in enumerate(s["b"])})
         self._c = {}
+
+    def pct_of(self, a, b):
+        return self.pct_.get((a["tag"], b["tag"])) or tuple(float(self.pct.get(s, 0)) for s in range(4))
 
     def evidence(self, a, b):
         return modelo.evidence(a["th"], b["th"], self.hist_a.get(a["tag"], ()), self.hist_d.get(b["tag"], ()))
@@ -136,10 +146,54 @@ def review(war, prob):
         d = prob.dist(m, b, fresh=x["def"] not in touched, cwl=war["cwl"], size=war["size"])
         touched.add(x["def"])
         e = sum(i * p for i, p in enumerate(d))
+        pc = prob.pct_of(m, b) if hasattr(prob, "pct_of") else None
+        ep = round(sum(p * v for p, v in zip(d, pc)), 1) if pc else None
         gap = x["stars"] - e
-        out.append({"o": x["order"], "a_pos": m.get("pos"), "a": m["name"], "a_tag": m["tag"], "a_th": m["th"], "b_pos": b.get("pos"), "b": b["name"], "b_th": b["th"], "p3": round(d[3], 3), "e": round(e, 2), "stars": x["stars"], "pct": x["pct"],
+        out.append({"o": x["order"], "a_pos": m.get("pos"), "a": m["name"], "a_tag": m["tag"], "a_th": m["th"], "b_pos": b.get("pos"), "b": b["name"], "b_th": b["th"], "p3": round(d[3], 3), "e": round(e, 2), "ep": ep, "stars": x["stars"], "pct": x["pct"],
                     "tone": "up" if gap >= NOTABLE else "down" if gap <= -NOTABLE else "ok"})
     return out
+
+
+def check(x, ended=True):
+    """Previsto antes de empezar frente a lo obtenido, y cada cuenta frente a lo que se esperaba de ella: con los ataques
+    hechos, lo esperado contra la aldea a la que fue; quien no atacó (guerra ya terminada), lo que tenía en el plan."""
+    b = x.get("before")
+    if not b:
+        return None
+    plan = {m["pos"]: m.get("plan") or [] for m in ((x.get("map_plan") or {}).get("us") or [])}
+    roster = (x.get("map_end") or x.get("map") or {}).get("us") or []
+    who = {}
+    for r in x.get("rows") or x.get("hits") or []:
+        p = who.setdefault(r["a_pos"], {"pos": r["a_pos"], "name": r["a"], "th": r["a_th"], "n": 0, "e": 0.0, "stars": 0, "ep": 0.0, "pct": 0.0, "miss": False, "has_ep": True})
+        p["n"] += 1
+        p["e"] += r["e"]
+        p["stars"] += r["stars"]
+        p["pct"] += r["pct"]
+        if r.get("ep") is None:
+            p["has_ep"] = False
+        else:
+            p["ep"] += r["ep"]
+    if ended:
+        for m in roster:
+            if m["pos"] in who or m.get("atk"):
+                continue
+            pl = plan.get(m["pos"]) or []
+            e = sum(a.get("e") or 0 for a in pl)
+            if e <= 0:
+                continue
+            pc = [a.get("pct") for a in pl]
+            who[m["pos"]] = {"pos": m["pos"], "name": m["name"], "th": m["th"], "n": 0, "e": e, "stars": 0, "ep": sum(pc) / len(pc) if all(v is not None for v in pc) else 0.0,
+                             "pct": 0.0, "miss": True, "has_ep": all(v is not None for v in pc)}
+    players = []
+    for p in who.values():
+        k = max(p["n"], 1)
+        players.append({"pos": p["pos"], "name": p["name"], "th": p["th"], "n": p["n"], "miss": p["miss"], "e": round(p["e"], 2), "stars": p["stars"],
+                        "ep": round(p["ep"] / k, 0) if p["has_ep"] else None, "pct": round(p["pct"] / k, 0), "gap": round(p["stars"] - p["e"], 2)})
+    players.sort(key=lambda p: (-p["gap"], -(p["pct"] - (p["ep"] or p["pct"]))))
+    us, them = x.get("us") or {}, x.get("them") or {}
+    return {"ended": ended, "size": x.get("size"), "cwl": x.get("kind") == "cwl" or bool(x.get("cwl")), "pred": {"us": round(b["us"]), "us_pct": b.get("us_pct"), "them": round(b["them"]), "them_pct": b.get("them_pct"), "win": b.get("win")},
+            "got": {"us": us.get("stars"), "us_pct": us.get("pct"), "them": them.get("stars"), "them_pct": them.get("pct")},
+            "players": players}
 
 
 def tally(rows):
@@ -188,8 +242,8 @@ def plan_before(war, snap):
     pick = p
     by = {}
     for r in pick["assign"]:
-        by.setdefault(r["a_tag"], []).append({"to": r["b_pos"], "p3": r["p3"], "e": r["stars"]})
-    on = {r["b_pos"]: {"by": r["a_pos"], "p3": r["p3"], "e": r["stars"]} for r in pick["assign"]}
+        by.setdefault(r["a_tag"], []).append({"to": r["b_pos"], "p3": r["p3"], "e": r["stars"], "pct": r.get("pct")})
+    on = {r["b_pos"]: {"by": r["a_pos"], "p3": r["p3"], "e": r["stars"], "pct": r.get("pct")} for r in pick["assign"]}
     return {"goal": pick.get("goal", "win"), "stars": pick["stars"], "triples": pick["triples"], "win": pick.get("win"),
             "us": [{"pos": m["pos"], "name": m["name"], "th": m["th"], "plan": by.get(m["tag"], [])} for m in sorted(war["a"]["members"], key=lambda m: m["pos"])],
             "them": [{"pos": m["pos"], "name": m["name"], "th": m["th"], **({"exp": on[m["pos"]]} if m["pos"] in on else {})} for m in sorted(war["b"]["members"], key=lambda m: m["pos"])]}

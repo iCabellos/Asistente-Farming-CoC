@@ -92,13 +92,24 @@ def _hungarian(cost):
     return out
 
 
+class Dist(tuple):
+    """Reparto de estrellas (0, 1, 2, 3) que además lleva la destrucción esperada de ese ataque (`xp`, en %)."""
+    xp = 0.0
+
+
+def _dist(prob, a, b, cwl, size, used):
+    p = Dist(prob.dist(a, b, fresh=not (used or b.get("touched") or b.get("best", 0)), cwl=cwl, size=size))
+    p.xp = exp_pct(p, prob, a, b) if cwl and not b.get("best", 0) else 0.0      # en liga desempata la destrucción acumulada
+    return p
+
+
 def grid(prob, attackers, bases, size, cwl=True, used=False):
     """Reparto de estrellas de cada cuenta contra cada aldea, tal como están ahora. Con `used`, como si todas las aldeas
     estuvieran ya atacadas: es lo que se encuentra un remate."""
     rows = {}
     for a in attackers:                     # con dos ataques la cuenta sale dos veces: se calcula una
         if a["tag"] not in rows:
-            rows[a["tag"]] = [prob.dist(a, b, fresh=not (used or b.get("touched") or b.get("best", 0)), cwl=cwl, size=size) for b in bases]
+            rows[a["tag"]] = [_dist(prob, a, b, cwl, size, used) for b in bases]
     return [rows[a["tag"]] for a in attackers]
 
 
@@ -109,8 +120,15 @@ def _gain(p, best):
 PCT_PRIOR = (31.0, 67.0, 78.0, 100.0)     # destrucción media con 0, 1, 2 y 3 estrellas si el modelo no trae la suya
 
 
-def exp_pct(p, prob=None):
-    """Destrucción esperada de un ataque: la media de cada nota de estrellas, pesada por su probabilidad."""
+W_PCT = .03              # en liga, 100 % de destrucción vale 0,03★ al repartir: solo decide entre repartos casi iguales en estrellas
+
+
+def exp_pct(p, prob=None, a=None, b=None):
+    """Destrucción esperada de un ataque: lo que suele dejar esa cuenta contra esa aldea con cada nota de estrellas
+    (modelo.Prob.pct_of), pesado por la probabilidad de cada nota. Sin pareja, la media general por estrellas."""
+    if a is not None and b is not None and hasattr(prob, "pct_of"):
+        t = prob.pct_of(a, b)
+        return round(sum(p[s] * t[s] for s in range(4)), 1)
     t = getattr(prob, "pct", None) or {}
     return round(sum(p[s] * float(t.get(s, t.get(str(s), PCT_PRIOR[s]))) for s in range(4)), 1)
 
@@ -121,7 +139,7 @@ def value(p, best, goal="stars"):
     pleno; con "safe", solo cuenta llegar a 2★ (y un poco lo demás)."""
     if best >= 3:
         return 0.0
-    g = _gain(p, best)
+    g = _gain(p, best) + W_PCT * getattr(p, "xp", 0.0) / 100
     if goal == "triples":
         return p[3] + W_S * g
     if goal == "bold":
@@ -418,7 +436,7 @@ def build(prob, attackers, bases, size, cwl=True, seed=0, stars_now=0, rival=Non
         for i, j in sorted(p_.items(), key=lambda kv: (attackers[kv[0]].get("pos") or 99, (phase or {}).get(kv[0], 1), bases[kv[1]].get("pos") or 99)):
             a, b, p = attackers[i], bases[j], dist[i][j]
             rows.append({"a_pos": a.get("pos"), "a": a["name"], "a_tag": a["tag"], "a_th": a["th"], "b_pos": b.get("pos"), "b": b["name"], "b_tag": b["tag"], "b_th": b["th"], "best": b.get("best", 0),
-                         "p3": round(p[3], 3), "p2": round(p[2], 3), "stars": round(_gain(p, b.get("best", 0)) + b.get("best", 0), 2), "pct": exp_pct(p, prob), "e": round(_gain(p, 0), 2), "tier": _tier(p[3]), "goal": _goal(p),
+                         "p3": round(p[3], 3), "p2": round(p[2], 3), "stars": round(_gain(p, b.get("best", 0)) + b.get("best", 0), 2), "pct": exp_pct(p, prob, a, b), "e": round(_gain(p, 0), 2), "tier": _tier(p[3]), "goal": _goal(p),
                          "why": _why(prob, a, b), "up": _up(a, b), "phase": (phase or {}).get(i, 1), "lone": i in lone, "ok": worth(p, b.get("best", 0))})
         return rows
 
@@ -504,4 +522,4 @@ def _matrix(attackers, bases, dist, prob=None):
     keep = list(seen.values())
     return {"a": [{"pos": attackers[i].get("pos"), "name": attackers[i]["name"], "th": attackers[i]["th"]} for i in keep], "b": [{"pos": b.get("pos"), "name": b["name"], "th": b["th"], "best": b.get("best", 0)} for b in bases],
             "p3": [[round(p[3] * 100) for p in dist[i]] for i in keep], "e": [[round(_gain(p, 0), 1) for p in dist[i]] for i in keep],
-            "pct": [[exp_pct(p, prob) for p in dist[i]] for i in keep], "tag": [attackers[i]["tag"] for i in keep]}
+            "pct": [[exp_pct(p, prob, attackers[i], bases[j]) for j, p in enumerate(dist[i])] for i in keep], "tag": [attackers[i]["tag"] for i in keep]}

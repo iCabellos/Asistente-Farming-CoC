@@ -537,9 +537,10 @@ function renderMembers(d) {
 }
 
 // La guerra en juego también se ve desde Guerras y Ligas: un aviso corto que lleva a Predicciones.
-function battleLink(b, kind) {
+function battleLink(b, kind, win) {
   if (!b || b.kind !== kind || b.ends < Date.now() / 1000) return '';
-  const live = b.state === 'inWar', x = b.now || b.before;
+  const live = b.state === 'inWar', x = {...(b.now || b.before)};
+  if (win != null) x.win = win;      // en Ligas, el mismo % que la previsión de la liga: un solo número para la misma guerra
   const head = `<a class="card-link text-reset text-decoration-none d-block" href="#predicciones"><div class="card-body d-flex flex-wrap align-items-center gap-2 py-2"><span class="badge ${live ? 'bg-green-lt' : 'bg-blue-lt'}">${live ? 'En juego' : 'En preparación'}</span><b>vs ${esc(b.them.name)}</b>${live ? `<span>${b.us.stars} – ${b.them.stars}</span>` : ''}${x ? `<span class="small text-secondary">Ganar: ${esPct(x.win)}</span>` : ''}<span class="ms-auto small">Ver predicción <i class="ti ti-arrow-right"></i></span></div></a>`;
   // la vista general de la guerra en juego: el mapa, cada cuenta frente a su espejo (lo pinta escenarios.js)
   return `<div class="card mb-3 es-overview">${head}${b.map && typeof esMap === 'function' ? `<div class="border-top">${esMap(b).replace('id="esMap"', 'id="esMapW"')}</div>` : ''}</div>`;
@@ -553,7 +554,7 @@ function warCards(rows, opts) {
       <div class="fw-bold text-truncate mt-1">vs ${esc(w.opponent)}</div>
       <div class="d-flex align-items-center mt-2"><span class="score">${w.stars}<span class="text-secondary"> – </span>${w.opp_stars}</span><span class="ms-auto">${resultBadge(w.result)}</span></div>
       <div class="vs" aria-hidden="true"><i class="us" style="flex:${w.stars / total}"></i><i class="them" style="flex:${w.opp_stars / total}"></i></div>
-      <div class="d-flex small text-secondary mt-1"><span>${dec(w.pct)} %</span><span class="ms-auto">${dec(w.opp_pct)} %</span></div>
+      <div class="d-flex small text-secondary mt-1"><span>${clanPct(w.pct, w.size, !!opts.round)}</span><span class="ms-auto">${clanPct(w.opp_pct, w.size, !!opts.round)}</span></div>
       ${opts.pred?.[w.end_ts] ? `<div class="es-prev">Se preveía ${esPct(opts.pred[w.end_ts].before.win)} de ganar · ${dec(opts.pred[w.end_ts].before.us, 0)}★</div>` : ''}</div></div></div>`; });
   (opts.live || []).forEach((w, i) => cards.push(`<div class="col-sm-6 col-lg-4 col-xl-3"><div class="card war-card ghost"><div class="card-body">
       <div class="d-flex small text-secondary"><span class="fw-medium">Ronda ${rows.length + i + 1}</span><span class="ms-auto">${w.phase === 'battle' ? '<span class="text-green"><i class="ti ti-swords me-1"></i>En batalla</span>' : '<i class="ti ti-hourglass me-1"></i>Preparación'}</span></div>
@@ -593,7 +594,40 @@ function renderWars(d) {
 // ---------- previsión de la liga: % por día, mapa de cada día con lo previsto de cada jugador, % general y puesto
 const lpPct = v => v == null ? '–' : Math.round(v * 100) + ' %';
 const lpTone = v => v == null ? 'bg-secondary-lt' : v >= .65 ? 'bg-green-lt' : v >= .35 ? 'bg-yellow-lt' : 'bg-red-lt';
-const lpStars = v => v == null ? '–' : dec(v, Number.isInteger(v) ? 0 : 1);
+const lpStars = v => v == null ? '–' : String(Math.round(v));
+// estrellas enteras y, en vez de decimales, la destrucción: «98★ · 85 %»
+const starsPct = (s, p) => s == null ? '–' : `${Math.round(s)}★${p == null ? '' : ` · ${Math.round(p)} %`}`;
+// destrucción de un clan en una guerra de liga: la suma de la de todas sus aldeas (máx. 100 % × aldeas), como en la
+// clasificación del juego. La API da la media por aldea; fuera de liga se deja la media, como en el juego.
+const clanPct = (avg, size, cwl = true) => avg == null ? '–' : cwl && size ? `${num(Math.round(avg * size))} %` : `${dec(avg, 1)} %`;
+const starsTot = (s, avg, size, cwl = true) => s == null ? '–' : `${Math.round(s)}★ · ${clanPct(avg, size, cwl)}`;
+// lo previsto antes de empezar frente a lo obtenido, y quién rindió por encima o por debajo (Ligas y Predicciones)
+function chkWho(p) {
+  const e = starsPct(p.e, p.ep);
+  return `<div class="chk-p"><span class="text-truncate"><b>${p.pos}.</b> <bdi>${esc(p.name)}</bdi> <small class="text-secondary">TH${p.th}</small></span>
+    <span class="chk-v">${p.miss ? `no atacó <small>· tenía previstas ${e}</small>` : `${starsPct(p.stars, p.pct)} <small>· previstas ${e}</small>`}</span></div>`;
+}
+function chkSplit(k) {
+  const up = [], down = [];
+  for (const p of k.players || []) {
+    const e = Math.round(p.e), dp = p.ep == null || p.miss ? 0 : p.pct - p.ep;
+    if (p.stars > e || (p.stars === e && dp >= 10)) up.push(p);
+    else if (p.stars < e || (p.stars === e && dp <= -10)) down.push(p);
+  }
+  return [up, down.reverse()];
+}
+function chkHtml(k, names = ['Nosotros', 'Rival']) {
+  if (!k) return '';
+  const p = k.pred, g = k.got, got = k.ended ? 'Obtenidas' : 'Llevamos';
+  const side = (t, pe, pp, ge, gp) => { const d = ge == null ? null : ge - pe;
+    return `<div class="chk-side"><div class="subheader text-truncate">${t}</div><div>Previstas: <b>${starsTot(pe, pp, k.size, k.cwl)}</b></div><div>${got}: <b>${starsTot(ge, gp, k.size, k.cwl)}</b>${d == null || !k.ended ? '' : ` <span class="badge ${d >= 0 ? 'bg-green-lt' : 'bg-red-lt'}">${d > 0 ? '+' : ''}${d}★</span>`}</div></div>`; };
+  const [up, down] = chkSplit(k);
+  const list = (v, cls, icon, t) => v.length ? `<div class="chk-l"><div class="chk-h ${cls}"><i class="ti ${icon} me-1"></i>${t}</div>${v.map(chkWho).join('')}</div>` : '';
+  const who = up.length || down.length ? `<div class="chk-ls">${list(up, 'text-green', 'ti-trending-up', 'Mejor de lo esperado')}${list(down, 'text-red', 'ti-trending-down', 'Peor de lo esperado')}</div>`
+    : (k.players || []).length ? '<div class="small text-secondary mt-2">Todos rindieron según lo esperado.</div>' : '';
+  return `<div class="chk"><div class="chk-tot">${side(names[0], p.us, p.us_pct, g.us, g.us_pct)}${side(names[1], p.them, p.them_pct, g.them, g.them_pct)}</div>
+    <div class="small text-secondary mt-1"><i class="ti ti-lock me-1"></i>Previstas: lo que se dijo antes de empezar la guerra, guardado sin tocar.${k.cwl && k.size ? ` La destrucción es la suma de todas las aldeas (máximo ${num(100 * k.size)} %), la que cuenta en la clasificación.` : ''}${k.ended ? '' : ' La guerra sigue en juego: cuentan los ataques ya hechos.'} Cada cuenta se compara con lo que se esperaba contra la aldea a la que fue${k.ended ? '; quien no atacó, con lo que tenía en el plan' : ''}.</div>${who}</div>`;
+}
 const lpDayName = x => x.round ? `Día ${x.round}` : 'Sin fecha';
 function lpDayState(x) {
   if (x.state === 'warEnded') return `<span class="badge ${RESULT[x.result][0]}">${RESULT[x.result][1]}</span>`;
@@ -603,23 +637,42 @@ function lpDayState(x) {
 function lpHit(h, dir) {
   const to = h.pos != null ? `${dir} ${h.pos}. <bdi>${esc(h.name || '')}</bdi> <small>TH${h.th ?? '?'}</small>` : '';
   if (h.real) return `<div class="lp-hit"><span class="es-chip es-chip-${h.stars}">${h.stars}★ ${Math.round(h.pct)} %</span><span class="lp-to">${to}</span></div>`;
-  return `<div class="lp-hit"><span class="es-chip lp-plan" title="Previsto: ${lpStars(h.stars)} estrellas de media, ${dec(h.pct, 0)} % de destrucción y ${lpPct(h.p3)} de pleno">${lpStars(h.stars)}★ ${dec(h.pct, 0)} %</span><span class="lp-to">${to} <small class="lp-p3">pleno ${lpPct(h.p3)}</small></span></div>`;
+  if (h.none) return `<div class="lp-none">No se espera que ataque</div>`;
+  const tip = `Lo esperado: ataca el ${lpPct(h.p_att)} de las veces; cuando ataca, va a esta aldea el ${lpPct(h.share)} y saca ${lpStars(h.stars)}★ y ${dec(h.pct, 0)} % de media, con pleno el ${lpPct(h.p3)}`;
+  return `<div class="lp-hit" title="${tip}"><span class="es-chip lp-plan">${lpStars(h.stars)}★ ${dec(h.pct, 0)} %</span><span class="lp-to">${to}
+    <small class="lp-p3">pleno ${lpPct(h.p3)}${h.p_att < .9 ? ` · ataca ${lpPct(h.p_att)}` : ''}${h.share < .6 ? ` · va ahí ${lpPct(h.share)}` : ''}</small></span></div>`;
+}
+// atacó X de sus N últimas participaciones (hasta 10): su probabilidad de atacar en «Según su participación»
+function lpPart(pt) {
+  if (!pt) return '';
+  const [x, n] = pt, p = n ? x / n : null;
+  return n ? `<span class="lp-part ${p >= .8 ? 'ok' : p >= .5 ? 'mid' : 'low'}" title="Atacó en ${x} de sus ${n} últimas participaciones (liga o guerra): ${Math.round(p * 100)} % de probabilidad de atacar">${x}/${n}</span>`
+    : '<span class="lp-part" title="Sin participaciones conocidas: se usa lo que ataca su clan">?</span>';
 }
 function lpCell(m, ended) {
   if (!m) return '<div class="es-map-c es-map-empty">–</div>';
-  const make = m.make.length ? m.make.map(h => lpHit(h, '→')).join('') : `<div class="lp-none">${ended ? 'No atacó' : 'Sin ataque previsto'}</div>`;
-  const take = m.take.length ? m.take.map(h => lpHit(h, '←')).join('') : `<div class="lp-none">${ended ? 'Nadie la atacó' : 'Sin ataque previsto del rival'}</div>`;
-  return `<div class="es-map-c lp-c"><div class="es-map-n"><b>${m.pos}.</b> <bdi>${esc(m.name)}</bdi><small>TH${m.th}</small></div>
-    <div class="lp-sum"><span class="lp-make" title="Estrellas que ${ended ? 'hizo' : 'se espera que haga'}"><i class="ti ti-sword"></i>${lpStars(m.make_exp ?? 0)}★</span><span class="text-secondary">vs</span><span class="lp-take" title="Estrellas que ${ended ? 'le hicieron' : 'se espera que le hagan'}"><i class="ti ti-shield"></i>${lpStars(m.take_exp ?? 0)}★</span></div>
-    <div class="lp-k">Hace</div>${make}<div class="lp-k">Recibe</div>${take}</div>`;
+  const make = m.make.length ? m.make.map(h => lpHit(h, '→')).join('') : `<div class="lp-none">${ended ? 'No atacó' : 'No se espera que ataque'}</div>`;
+  const real = m.take.map(h => lpHit(h, '←')).join(''), x = m.take_exp;
+  const take = (real || '') + (x ? `<div class="lp-hit" title="Con cuántas estrellas acaba su aldea en las simulaciones: media, veces con pleno y destrucción media"><span class="es-chip lp-plan">${lpStars(x.stars)}★ ${dec(x.pct, 0)} %</span><span class="lp-to"><small>acaba así de media · pleno ${lpPct(x.p3)}${x.p0 > .3 ? ` · intacta ${lpPct(x.p0)}` : ''}</small></span></div>` : '')
+    || `<div class="lp-none">${ended ? 'Nadie la atacó' : '–'}</div>`;
+  const got = x ? x.stars : m.take_real ?? 0;
+  return `<div class="es-map-c lp-c"><div class="es-map-n"><b>${m.pos}.</b> <bdi>${esc(m.name)}</bdi><small>TH${m.th}</small>${lpPart(m.part)}</div>
+    <div class="lp-sum"><span class="lp-make" title="Estrellas que ${ended ? 'hizo' : 'se espera que haga (contando la posibilidad de que no ataque)'}"><i class="ti ti-sword"></i>${lpStars(m.make_exp ?? 0)}★</span><span class="text-secondary">vs</span><span class="lp-take" title="Estrellas con las que ${ended ? 'acabó' : 'se espera que acabe'} su aldea"><i class="ti ti-shield"></i>${lpStars(got)}★</span></div>
+    <div class="lp-k">Hace</div>${make}<div class="lp-k">Su aldea</div>${take}</div>`;
 }
 function lpMatrix(mx) {
   if (!mx || !mx.a?.length) return '';
   const head = mx.b.map(b => `<th class="text-center" title="${esc(b.name)} · TH${b.th}${b.best ? ` · ya tiene ${b.best}★` : ''}">${b.pos}<div class="small text-secondary">TH${b.th}</div></th>`).join('');
   const rows = mx.a.map((a, i) => `<tr><td class="text-nowrap"><b>${a.pos ?? ''}.</b> ${esc(a.name)} <small class="text-secondary">TH${a.th}</small></td>${mx.b.map((b, j) => { const p3 = mx.p3[i][j];
-    return `<td class="text-center lp-mx" style="--h:${p3 / 100}" title="${esc(a.name)} contra ${b.pos}. ${esc(b.name)}: ${p3} % de pleno, ${dec(mx.e[i][j], 1)}★${mx.pct ? ` y ${dec(mx.pct[i][j], 0)} %` : ''} de media"><b>${p3} %</b><div class="small">${dec(mx.e[i][j], 1)}★${mx.pct ? ` · ${dec(mx.pct[i][j], 0)} %` : ''}</div></td>`; }).join('')}</tr>`).join('');
+    return `<td class="text-center lp-mx" style="--h:${p3 / 100}" title="${esc(a.name)} contra ${b.pos}. ${esc(b.name)}: ${p3} % de pleno, ${starsPct(mx.e[i][j], mx.pct?.[i][j])} de media"><b>${p3} %</b><div class="small">${starsPct(mx.e[i][j], mx.pct?.[i][j])}</div></td>`; }).join('')}</tr>`).join('');
   return `<details class="mt-3"><summary class="small text-secondary"><i class="ti ti-table me-1"></i>Qué se espera de cada jugador contra cada aldea: % de pleno, estrellas y destrucción</summary>
     <div class="table-responsive mt-2"><table class="table table-sm table-vcenter mb-0 lp-mx-t"><thead><tr><th>Jugador · aldea rival →</th>${head}</tr></thead><tbody>${rows}</tbody></table></div></details>`;
+}
+function lpPillStars(x) {
+  const k = x.check, prev = k ? k.pred.us : x.exp?.us, pp = k ? k.pred.us_pct : x.exp?.us_pct;
+  const p = prev == null ? '' : `<span>Previstas: <b>${starsTot(prev, pp, x.size)}</b></span>`;
+  const g = x.state === 'warEnded' ? `<span>Obtenidas: <b>${starsTot(x.us.stars, x.us.pct, x.size)}</b></span>` : x.state === 'inWar' && x.us ? `<span>Llevamos: <b>${x.us.stars}★</b></span>` : '';
+  return p || g ? `<small class="lp-pill-s">${p}${g}</small>` : '';
 }
 function lpDay(x, us) {
   const ended = x.state === 'warEnded', n = Math.max(x.players.length, x.rivals.length), them = new Map(x.rivals.map(r => [r.pos, r]));
@@ -627,26 +680,52 @@ function lpDay(x, us) {
     return `<div class="es-map-r">${lpCell(a, ended)}<i class="ti ti-arrows-horizontal text-secondary"></i>${lpCell(b, ended)}</div>`; }).join('');
   const e = x.exp || {}, live = x.state === 'inWar';
   const score = ended ? `<div class="es-bat-n">${x.us.stars}<span>–</span>${x.them.stars}</div>` : `<div class="es-bat-n" title="Estrellas esperadas al acabar">${lpStars(e.us)}<span>–</span>${lpStars(e.them)}</div>`;
-  const sub = ended ? `${dec(x.us.pct, 1)} % frente a ${dec(x.them.pct, 1)} % de destrucción` : `Previsto: ${dec(e.us_pct, 0)} % frente a ${dec(e.them_pct, 0)} % de destrucción · entre ${e.us_lo} y ${e.us_hi}★ frente a ${e.them_lo}-${e.them_hi}★${live && x.us ? ` · ahora ${x.us.stars}-${x.them?.stars ?? 0}` : ''}`;
+  const sub = ended ? `${clanPct(x.us.pct, x.size)} frente a ${clanPct(x.them.pct, x.size)} de destrucción (de ${num(100 * x.size)} %)` : `Previsto: ${clanPct(e.us_pct, x.size)} frente a ${clanPct(e.them_pct, x.size)} de destrucción (de ${num(100 * x.size)} %) · entre ${e.us_lo} y ${e.us_hi}★ frente a ${e.them_lo}-${e.them_hi}★${live && x.us ? ` · ahora ${x.us.stars}-${x.them?.stars ?? 0}` : ''}`;
   return `<div class="d-flex flex-wrap align-items-center gap-2 mb-2"><b>${lpDayName(x)}${x.date ? ` · ${x.date}` : ''}</b>${lpDayState(x)}${x.deduced ? '<span class="badge bg-secondary-lt" title="La API aún no la ha publicado: se deduce del calendario">deducida</span>' : !x.known && !ended ? '<span class="badge bg-secondary-lt" title="Aún no se sabe qué día toca: se usa la última alineación conocida">día sin confirmar</span>' : ''}
       ${ended ? '' : `<span class="ms-auto lp-win ${lpTone(x.win)}" title="Veces que ganamos esta guerra en las simulaciones de la liga">${lpPct(x.win)} de victoria</span>`}</div>
     <div class="es-bat-score es-map-score"><div class="es-bat-s"><b><bdi>${esc(us || 'Nosotros')}</bdi></b></div>${score}<div class="es-bat-s r"><b><bdi>${esc(x.rival_name)}</bdi></b></div></div>
     <div class="small text-secondary text-center mb-2">${sub}</div>
-    ${ended ? '' : '<div class="small text-secondary mb-1"><i class="ti ti-info-circle me-1"></i>Cada jugador: estrellas que hará (<i class="ti ti-sword"></i>) frente a las que le harán (<i class="ti ti-shield"></i>). Lo nuestro sigue el plan de más % de victoria; lo del rival, su mejor reparto. Con borde de puntos, lo previsto; en color, lo ya hecho.</div>'}
+    ${chkHtml(x.check, [us || 'Nosotros', x.rival_name])}
+    ${ended ? '' : '<div class="small text-secondary mb-1"><i class="ti ti-info-circle me-1"></i>Cada jugador: estrellas que se espera que haga (<i class="ti ti-sword"></i>) frente a con cuántas acabará su aldea (<i class="ti ti-shield"></i>), y la destrucción esperada. Sale de las mismas simulaciones que el % de victoria de este apartado: a qué aldea va cada uno en el reparto óptimo y lo que se espera que saque, sea bueno o malo. Con borde de puntos, lo esperado; en color, lo ya hecho. El plan recomendado está en Predicciones.</div>'}
     <div class="es-map lp-map">${rows}</div>
     ${ended ? '' : lpMatrix(x.matrix)}`;
 }
-function lpBlock(F) {
-  if (!F || !F.days?.length) return '';
+const LP_SCEN = {
+  todos: ['Si atacan todos', 'Todas las cuentas alineadas atacan, nuestras y rivales, y cada clan reparte sus ataques de la forma óptima (el reparto que más estrellas suma). Del historial solo se usa lo que sabe hacer cada cuenta contra cada aldea, no si suele atacar.'],
+  part: ['Según su participación', 'Igual que «Si atacan todos», pero cada cuenta ataca según sus 10 últimas participaciones, de liga o de guerra normal: si atacó en 7 de 10, un 70 %; 10/10, un 100 %; 0/10, un 0 %. Solo cuentan las guerras en las que estaba inscrita, y no cuenta como fallo una guerra normal sin atacar en la que su espejo y todas las aldeas de debajo ya tenían pleno.'],
+  liga: ['Con la participación de esta liga', 'Igual, pero cada cuenta ataca con lo visto en esta liga y nada más: (rondas − días que estuvo alineada sin atacar) / rondas. Con 2 fallos de 7 rondas, 5/7; con 6 fallos, 1/7.'],
+};
+function lpBlock(F0) {
+  if (!F0) return '';
+  const keys = F0.scen ? Object.keys(F0.scen) : [], sk = keys.includes(S.ligaScen) ? S.ligaScen : 'todos', X = F0.scen?.[sk];
+  const F = X ? {...F0, days: X.days, forecast: X.forecast, ranks: X.ranks} : F0;
+  if (!F.days?.length) return '';
   const f = F.forecast || {}, days = F.days, key = x => `${x.round ?? 'x'}|${x.rival}`;
+  const tabs = F0.scen ? `<div class="btn-group mb-2 flex-wrap" role="group" aria-label="Escenario">${Object.entries(LP_SCEN).map(([k, [t]]) => keys.includes(k)
+      ? `<button type="button" class="btn btn-sm ${k === sk ? 'btn-primary' : 'btn-ghost-secondary'}" data-lscen="${k}">${t}</button>`
+      : `<button type="button" class="btn btn-sm btn-ghost-secondary" disabled title="Aparece cuando termine el primer día de la liga">${t}</button>`).join('')}</div>
+    <div class="small text-secondary mb-3">${LP_SCEN[sk][1]}${!keys.includes('liga') ? ' El apartado «Con la participación de esta liga» aparece cuando termine el primer día.' : ''}</div>` : '';
+  const T = F0.scen?.todos?.forecast, Pp = F0.scen?.part?.forecast, cl = F0.scen?.part?.clans || [];
+  const gap = T && Pp ? `<div class="lp-cmp mb-3">
+      <div class="lp-cmp-c"><div class="subheader">Si atacan todos</div><div class="h2 mb-0">${lpPct(T.win_avg ?? T.win_season)}</div><div class="small text-secondary">de victoria · lo más probable, ${T.rank}º (${lpPct(T.rank_prob)})</div></div>
+      <div class="lp-cmp-c"><div class="subheader">Según su participación</div><div class="h2 mb-0">${lpPct(Pp.win_avg ?? Pp.win_season)}</div><div class="small text-secondary">de victoria · lo más probable, ${Pp.rank}º (${lpPct(Pp.rank_prob)})</div></div>
+      <div class="lp-cmp-w small">${cl.length ? `<div class="text-secondary mb-1">La diferencia es quién ataca. Media de sus 10 últimas participaciones:</div>${cl.map(c => `<div class="lp-cmp-r ${c.us ? 'fw-bold' : ''}"><span class="text-truncate"><bdi>${esc(c.name)}</bdi></span><span>${lpPct(c.p)}</span><small class="text-secondary">${c.low ? `${c.low} de ${c.n} por debajo del 50 %` : ''}</small></div>`).join('')}` : ''}</div></div>` : '';
+  const partList = sk === 'part' && X?.use?.length ? `<details class="mt-2"><summary class="small text-secondary"><i class="ti ti-user-question me-1"></i>Participación de cada cuenta (sus 10 últimas)</summary>
+    <div class="table-responsive mt-2"><table class="table table-sm mb-0"><thead><tr><th>Cuenta</th><th>Clan</th><th class="text-end">Atacó</th><th class="text-end">Probabilidad de atacar</th></tr></thead><tbody>
+    ${X.use.map(u => `<tr${u.us ? ' class="fw-bold"' : ''}><td>${esc(u.name)}</td><td>${esc(u.clan)}</td><td class="text-end">${u.n ? `${u.x}/${u.n}` : 'sin datos'}</td><td class="text-end">${lpPct(u.p)}</td></tr>`).join('')}</tbody></table></div></details>` : '';
+  const useList = sk === 'liga' && X?.use?.length ? `<details class="mt-2"><summary class="small text-secondary"><i class="ti ti-user-x me-1"></i>${plural(X.use.length, 'cuenta ha fallado', 'cuentas han fallado')} algún día en esta liga</summary>
+    <div class="table-responsive mt-2"><table class="table table-sm mb-0"><thead><tr><th>Cuenta</th><th>Clan</th><th class="text-end">Días sin atacar</th><th class="text-end">Probabilidad de atacar</th></tr></thead><tbody>
+    ${X.use.map(u => `<tr${u.us ? ' class="fw-bold"' : ''}><td>${esc(u.name)}</td><td>${esc(u.clan)}</td><td class="text-end">${u.missed}</td><td class="text-end">${lpPct(u.p)}</td></tr>`).join('')}</tbody></table></div></details>` : '';
   const cur = days.find(x => key(x) === S.ligaDay) || days.find(x => x.state !== 'warEnded') || days[days.length - 1];
   const kpi = (t, v, sub, tip = '') => `<div class="lp-kpi" title="${tip}"><div class="subheader">${t}</div><div class="h1 mb-0">${v}</div>${sub ? `<div class="small text-secondary">${sub}</div>` : ''}</div>`;
   const ranks = (F.ranks || []).map((p, i) => `<div class="lp-rk ${i + 1 === f.rank ? 'on' : ''}" title="${i + 1}º: ${lpPct(p)}"><div class="lp-rk-b" style="height:${Math.max(2, Math.round(p * 100))}%"></div><small>${i + 1}º</small></div>`).join('');
-  const pills = days.map(x => `<button type="button" class="lp-pill ${key(x) === key(cur) ? 'on' : ''}" data-lday="${esc(key(x))}"><span>${lpDayName(x)}</span><small class="text-truncate"><bdi>${esc(x.rival_name)}</bdi></small><span class="badge ${x.state === 'warEnded' ? RESULT[x.result][0] : lpTone(x.win)}">${x.state === 'warEnded' ? RESULT[x.result][1] : lpPct(x.win)}</span></button>`).join('');
+  const pills = days.map(x => `<button type="button" class="lp-pill ${key(x) === key(cur) ? 'on' : ''}" data-lday="${esc(key(x))}"><span>${lpDayName(x)}</span><small class="text-truncate"><bdi>${esc(x.rival_name)}</bdi></small><span class="badge ${x.state === 'warEnded' ? RESULT[x.result][0] : lpTone(x.win)}">${x.state === 'warEnded' ? RESULT[x.result][1] : lpPct(x.win)}</span>${lpPillStars(x)}</button>`).join('');
   const when = F.ts ? new Date(F.ts * 1000).toLocaleString('es-ES', {day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit'}) : null;
   return `<div class="card mb-3"><div class="card-body">
     <div class="d-flex flex-wrap align-items-center gap-2 mb-3"><h3 class="card-title mb-0"><i class="ti ti-crystal-ball me-1"></i>Previsión de la liga</h3>
       <span class="small text-secondary ms-auto">${S.visiting ? '<i class="ti ti-refresh spin me-1"></i>Actualizando con los últimos datos…' : when ? `<i class="ti ti-clock me-1"></i>Calculada el ${when}` : ''}</span></div>
+    ${gap}
+    ${tabs}
     ${F.off ? '<div class="alert alert-info py-2"><i class="ti ti-info-circle me-1"></i>El clan no está ahora en liga: es lo último que se calculó.</div>' : ''}${F.error ? `<div class="alert alert-warning py-2">${esc(F.error)}</div>` : ''}
     <div class="lp-kpis">
       ${kpi('Victoria general', lpPct(f.win_avg ?? f.win_season), f.left ? `media de las ${plural(f.left, 'guerra', 'guerras')} que quedan` : 'de la temporada', 'Media del % de ganar cada guerra que queda')}
@@ -656,10 +735,21 @@ function lpBlock(F) {
       ${kpi('Quedar 1º', lpPct(f.first), f.promote != null ? `ascenso ${lpPct(f.promote)}${f.demote != null ? ` · descenso ${lpPct(f.demote)}` : ''}` : '')}
       <div class="lp-kpi"><div class="subheader">Probabilidad de cada puesto</div><div class="lp-rks">${ranks}</div></div>
     </div>
+    ${useList}${partList}
     ${lpCover(F.cover)}
+    ${lpModel(F.model)}
     <div class="lp-pills mt-3" role="tablist" aria-label="Día de guerra">${pills}</div>
     <div class="mt-3">${lpDay(cur, F.us_name)}</div>
   </div></div>`;
+}
+// qué se ha medido contra los resultados reales de las últimas semanas: así se sabe cuánto fiarse
+function lpModel(m) {
+  if (!m || (!m.strength && !m.pct && m.calib == null)) return '';
+  const st = m.strength, pc = m.pct, bits = [];
+  if (m.calib != null) bits.push(`cuando dice X % de pleno, en lo real se desvía de media ${dec(m.calib * 100, 1)} puntos`);
+  if (st) bits.push(st.used ? `el nivel de la cuenta y los héroes frente a su TH entran porque acercan la previsión a lo real (error ${dec(st.error_without, 4)} → ${dec(st.error_with, 4)})` : `el nivel de la cuenta y los héroes frente a su TH se han probado y no la acercan a lo real (${dec(st.error_without, 4)} sin ellos, ${dec(st.error_with, 4)} con ellos): no entran`);
+  if (pc) bits.push(pc.used ? `la destrucción de cada jugador contra cada aldea falla de media ${dec(pc.error, 1)} puntos (la media fija por estrellas fallaba ${dec(pc.error_table, 1)})` : `la destrucción por jugador no mejora la media por estrellas: se usa la media`);
+  return `<div class="small text-secondary mt-1"><i class="ti ti-target me-1"></i>Comprobado con ${num(pc?.n || 0)} ataques reales de las últimas 6 semanas que el modelo no vio al entrenar: ${bits.join('; ')}.</div>`;
 }
 // con qué historial se ha calculado: ligas y guerras normales de todos los jugadores de la liga
 function lpCover(c) {
@@ -688,6 +778,7 @@ function lpRankKpi(F, f, kpi) {
 }
 function lpWire() {
   $('clanView').querySelectorAll('[data-lday]').forEach(b => b.onclick = () => { S.ligaDay = b.dataset.lday; paint(); });
+  $('clanView').querySelectorAll('[data-lscen]').forEach(b => b.onclick = () => { S.ligaScen = b.dataset.lscen; paint(); });
 }
 // entrar en Ligas recalcula la previsión con los últimos datos; el servidor decide si hace falta, para no gastar cuota en cada visita
 function lpVisit() {
@@ -712,7 +803,7 @@ function renderLeagues(d) {
   const lab = months.map(m => { const [y, mo] = m.split('-'); return `${mo}/${y.slice(2)}`; });
   const liveCwl = live ? d.live.filter(w => w.type === 'cwl') : [];
   $('clanView').innerHTML = `
-    ${battleLink(d.battle, 'cwl')}
+    ${battleLink(d.battle, 'cwl', d.forecast?.days?.find(x => x.state !== 'warEnded' && d.battle && x.rival === d.battle.them?.tag)?.win)}
     ${months.length > 1 ? `<div class="d-flex align-items-center gap-2 mb-3"><span class="small text-secondary">Temporada</span><select class="form-select form-select-sm w-auto" id="seasonPick" aria-label="Temporada">${months.slice().reverse().map(m => `<option ${m === month ? 'selected' : ''}>${m}</option>`).join('')}</select></div>` : ''}
     ${cur ? `<div class="card hero mb-3"><div class="card-body d-flex flex-wrap align-items-center gap-4">
       <div style="flex:1 1 220px"><div class="subheader">${live ? 'Liga en curso' : 'Liga'}</div><div class="h1 mb-0">${esc(cur.league || '–')}</div></div>
@@ -983,7 +1074,7 @@ $('clanView').addEventListener('keydown', e => {
 $('clanRefresh').onclick = () => { $('clanRefresh').disabled = true; $('clanSync').innerHTML = '<i class="ti ti-refresh spin me-1"></i>Recogiendo datos…'; watchProgress(12000);
   api('api/sync', {}).then(j => { if (!j.started) toast('Ya hay una recogida en marcha', 'secondary'); S.syncing = true; }).catch(e => { toast(esc(e.message), 'danger'); load(); }); };
 window.addEventListener('hashchange', () => Clan.show());
-esBind({S, dec, plural, empty, sec, hash, paint, watchProgress});
+esBind({S, dec, plural, empty, sec, hash, paint, watchProgress, chkHtml, starsPct, clanPct, starsTot});
 Clan.show();
 $('clanForm').onsubmit = e => { e.preventDefault();
   api('api/tag', {clan_tag: $('clanTagInput').value}).then(() => { toast('<i class="ti ti-check me-1"></i>Clan guardado; recogiendo datos…'); load(); }).catch(err => toast(esc(err.message), 'danger')); };

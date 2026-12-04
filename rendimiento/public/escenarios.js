@@ -1,8 +1,8 @@
 // Pestaña Escenarios: primero la respuesta (dónde podemos acabar) y, al desplegar, el porqué de cada cifra.
 // Todos los números vienen de liga.py; aquí sólo se ordenan. El simulador es lo único que se calcula en el navegador.
 // rendimiento.js guarda sus utilidades en su propio ámbito y las presta al arrancar.
-let S, dec, plural, empty, sec, hash, paint, watchProgress;
-function esBind(c) { ({S, dec, plural, empty, sec, hash, paint, watchProgress} = c); }
+let S, dec, plural, empty, sec, hash, paint, watchProgress, chkHtml, starsPct, clanPct, starsTot;
+function esBind(c) { ({S, dec, plural, empty, sec, hash, paint, watchProgress, chkHtml, starsPct, clanPct, starsTot} = c); }
 // La pestaña enseña lo que toca según en qué esté el clan ahora mismo.
 const ES_PAGE = {
   liga: ['Predicciones de liga', 'Dónde podemos acabar esta liga, qué hace falta para cada puesto y cómo va cambiando día a día. Se actualiza sola con cada recogida.'],
@@ -72,6 +72,15 @@ function esPositions(v) {
       ${body ? '<i class="ti ti-chevron-down es-chev"></i>' : ''}<span class="es-line">${esLine(r, v)}</span></summary>${body ? `<div class="es-body">${body}</div>` : ''}</details>`;
   }).join('')}</div>${end < rows.length - 1 ? `<div class="small text-secondary mt-2">Cualquier puesto por debajo del ${rows[end].pos}º también está cubierto.</div>` : ''}`;
 }
+// las dos formas de verlo: si atacan todos (lo que podemos) y según la participación de cada cuenta (lo que suele pasar)
+function esTwoWays(v) {
+  const T = v.scen?.todos?.forecast, P = v.scen?.part?.forecast;
+  if (!T || !P) return '';
+  const col = (t, f, note) => `<div class="es-two-c"><small>${t}</small><b>${esPct(f.win_avg ?? f.win_season)}</b><small>de victoria · ${f.rank}º lo más probable (${esPct(f.rank_prob)}) · 1º ${esPct(f.first)}</small><small class="text-secondary">${note}</small></div>`;
+  const cl = v.scen.part.clans || [];
+  return `<div class="es-two mt-2">${col('Si atacan todos', T, 'Todas las cuentas atacan y cada clan reparte de la mejor forma.')}${col('Según su participación', P, 'Cada cuenta ataca como en sus 10 últimas participaciones (X/10).')}</div>
+    <div class="small text-secondary mt-2">Mismo reparto de ataques en los dos casos: la diferencia es solo quién ataca.${cl.length ? ` Media de las 10 últimas participaciones: ${cl.map(c => `${c.us ? '<b>' : ''}${esc(c.name)} ${esPct(c.p)}${c.us ? '</b>' : ''}`).join(' · ')}.` : ''} El resto de esta página (puestos, guerras, plan) sale de «Según su participación».</div>`;
+}
 function esHero(v) {
   const me = esMe(v), n = v.clans, rows = v.needs.rows, likely = v.ranks.indexOf(Math.max(...v.ranks)) + 1;
   const up = v.zones.promote ? rows[v.zones.promote - 1] : null, safe = v.zones.demote ? rows[n - v.zones.demote - 1] : null;
@@ -83,6 +92,7 @@ function esHero(v) {
   return `<div class="card hero mb-3"><div class="card-body">
     <div class="subheader">${esc(v.league || 'Liga')} · ${v.state === 'ended' ? 'Terminada' : `Ronda ${Math.min(v.rounds_done + 1, v.rounds_total)} de ${v.rounds_total}`}</div>
     <div class="hero-line mt-1">${phase}</div>
+    ${esTwoWays(v)}
     <div class="es-chips">${chip('Ascender', up)}${chip('Evitar el descenso', safe)}${v.state !== 'ended' ? `<div class="es-chip"><small>Puesto final posible</small><b>${rng}</b></div>` : ''}</div>
     ${v.state !== 'ended' && up && up.status === 'posible' ? `<div class="small text-secondary mt-2">Si atacan todos los que pueden, ascender sube al ${esPct(v.ranks_all.slice(0, v.zones.promote).reduce((a, b) => a + b, 0))}; si además siguen el plan de ataque, al ${esPct(v.ranks_plan.slice(0, v.zones.promote).reduce((a, b) => a + b, 0))}.</div>` : ''}
     ${v.inactive.length ? `<div class="small text-secondary mt-2"><i class="ti ti-user-off me-1"></i>Se cuenta que no atacan: ${v.inactive.map(esc).join(', ')}. Se cambia en Admin.</div>` : ''}
@@ -90,12 +100,17 @@ function esHero(v) {
 }
 function esTable(v) {
   return `<div class="card-body pt-2"><div class="table-responsive"><table class="xd-t es-table"><thead><tr><th>#</th><th>Clan</th><th>★</th><th>Previsión</th><th>Puede acabar</th><th class="d-none d-sm-table-cell">V-E-D</th><th class="d-none d-sm-table-cell">Destrucción</th></tr></thead><tbody>
-    ${v.table.map(x => `<tr class="${x.us ? 'es-us' : ''} es-z-${x.zone}"><td>${x.rank}</td><td class="es-clan">${esc(x.name)}</td><td><b>${num(x.stars)}</b></td><td>${num(Math.round(x.mean))}<small>${num(x.lo)}-${num(x.hi)}</small></td><td>${x.from === x.to ? `${x.from}º` : `${x.from}º-${x.to}º`}</td><td class="d-none d-sm-table-cell">${x.won}-${x.tied}-${x.lost}</td><td class="d-none d-sm-table-cell">${dec(x.pct, 1)} %</td></tr>`).join('')}</tbody></table></div>
+    ${v.table.map(x => `<tr class="${x.us ? 'es-us' : ''} es-z-${x.zone}"><td>${x.rank}</td><td class="es-clan">${esc(x.name)}</td><td><b>${num(x.stars)}</b></td><td>${num(Math.round(x.mean))}<small>${num(x.lo)}-${num(x.hi)}</small></td><td>${x.from === x.to ? `${x.from}º` : `${x.from}º-${x.to}º`}</td><td class="d-none d-sm-table-cell">${x.won}-${x.tied}-${x.lost}</td><td class="d-none d-sm-table-cell">${clanPct(x.pct, v.size)}</td></tr>`).join('')}</tbody></table></div>
     <div class="small text-secondary mt-2">Cuentan las guerras terminadas, con 10 estrellas extra por victoria. Las zonas de color marcan ${plural(v.zones.promote, 'plaza', 'plazas')} de ascenso y ${plural(v.zones.demote, 'plaza', 'plazas')} de descenso${v.zones.default ? ' (valor habitual: se ajusta en Admin)' : ''}.</div></div>`;
+}
+function esAllWin(v, g) {
+  const rival = g.a === v.us ? g.b : g.a, d = (v.scen?.todos?.days || []).find(x => x.rival === rival && x.state !== 'warEnded');
+  const mine = g.a === v.us ? g.win_a : g.win_b;
+  return d ? `<div class="small text-secondary">Ganar: ${esPct(mine)} según su participación · ${esPct(d.win)} si atacan todos</div>` : '';
 }
 function esGames(v) {
   const direct = v.needs.rows.find(r => r.status === 'posible')?.rival_tag, card = g => `<div class="es-game">
-      <div class="es-game-h">${esRound(g.round)}${g.deduced ? ' · cruce deducido' : ''}${g.state === 'inWar' ? ' · <span class="text-green">en juego</span>' : g.state === 'preparation' ? ' · preparación' : ''}<span class="ms-auto">Gana ${esc(g.win_a >= g.win_b ? g.a_name : g.b_name)}: ${esPct(Math.max(g.win_a, g.win_b))}</span></div>
+      <div class="es-game-h">${esRound(g.round)}${g.deduced ? ' · cruce deducido' : ''}${g.state === 'inWar' ? ' · <span class="text-green">en juego</span>' : g.state === 'preparation' ? ' · preparación' : ''}<span class="ms-auto">Gana ${esc(g.win_a >= g.win_b ? g.a_name : g.b_name)}: ${esPct(Math.max(g.win_a, g.win_b))}</span></div>${g.mine ? esAllWin(v, g) : ''}
       ${[['a', g.a_name, g.ax, g.alo, g.ahi, g.a_cur, g.a_diff], ['b', g.b_name, g.bx, g.blo, g.bhi, g.b_cur, g.b_diff]].map(([k, name, x, lo, hi, cur, diff]) => `<div class="es-game-r"><span class="text-truncate ${g[k] === v.us ? 'fw-bold' : ''}">${esc(name)}</span>${cur ? `<small>lleva ${esStars(cur.stars)}</small>` : ''}${esDiff(diff)}<b>${dec(x, 0)}★</b><small>${num(lo)}-${num(hi)}</small></div>`).join('')}</div>`;
   const mine = v.games.filter(g => g.mine), rival = v.games.filter(g => direct && !g.mine && [g.a, g.b].includes(direct)), rest = v.games.filter(g => !g.mine && !rival.includes(g));
   if (!v.games.length) return `<div class="card-body">${empty('No quedan guerras por jugar')}</div>`;
@@ -150,7 +165,7 @@ function esPlanCards(rows) {     // una tarjeta por cuenta, con su ataque o sus 
 function esMatrix(p, alt) {
   const m = p.matrix, rows = alt ? p.alt.assign : p.assign, on = new Set(rows.map(a => `${a.a_pos}|${a.b_pos}`));
   const cell = (x, e, a, b) => { const up = false, used = on.has(`${a.pos}|${b.pos}`), c = `background:rgba(45,160,90,${(x / 100 * .75).toFixed(2)})`;
-    return `<td class="${used ? 'es-on' : ''} ${up ? 'es-up' : ''} ${b.best >= 3 ? 'es-done' : ''}" style="${up || b.best >= 3 ? '' : c}" title="${esc(a.name)} a ${esc(b.name)}: ${x} % de pleno${e == null ? '' : `, ${dec(e, 1)}★ de media`}">${b.best >= 3 ? '★' : x}</td>`; };
+    return `<td class="${used ? 'es-on' : ''} ${up ? 'es-up' : ''} ${b.best >= 3 ? 'es-done' : ''}" style="${up || b.best >= 3 ? '' : c}" title="${esc(a.name)} a ${esc(b.name)}: ${x} % de pleno${e == null ? '' : `, ${Math.round(e)}★ de media`}">${b.best >= 3 ? '★' : x}</td>`; };
   return `<div class="table-responsive es-mx-w"><table class="es-mx"><thead><tr><th>Ataca</th>${m.b.map(b => `<th title="${esc(b.name)}">${b.pos}<small>TH${b.th}</small></th>`).join('')}</tr></thead><tbody>
     ${m.a.map((a, i) => `<tr><th title="${esc(a.name)}">${a.pos}. <bdi>${esc(a.name)}</bdi></th>${m.p3[i].map((x, j) => cell(x, m.e?.[i]?.[j], a, m.b[j])).join('')}</tr>`).join('')}</tbody></table></div>
     <div class="small text-secondary mt-1">% de pleno de cada cuenta contra cada aldea (al pasar por encima, las estrellas de media). Más verde, más probable. Recuadro: lo que propone el plan ${alt ? '2' : '1'}.</div>`;
@@ -173,7 +188,7 @@ function esAltText(a) {
 function esAltBox(p) {
   const a = esAlt(p), [cls, icon, title] = ES_VERDICT[a.verdict] || ES_VERDICT.igual;
   const move = r => { const change = r.was == null ? `entra al ${r.now}` : r.now == null ? `deja el ${r.was} y queda en reserva` : `al ${r.now} en vez del ${r.was}`, d = (r.p_now ?? 0) - (r.p_was ?? 0);
-    return `<div class="es-sw-r"><span><b>${r.pos}.</b> ${esB(r.name)} ${change}</span><small>${r.e_was == null ? '–' : dec(r.e_was, 1) + '★'} → ${r.e_now == null ? '–' : dec(r.e_now, 1) + '★'}</small><b class="${d >= 0 ? 'text-green' : 'text-red'}">${esSigned(Math.round(d * 100), 0)} % pleno</b></div>`; };
+    return `<div class="es-sw-r"><span><b>${r.pos}.</b> ${esB(r.name)} ${change}</span><small>${r.e_was == null ? '–' : Math.round(r.e_was) + '★'} → ${r.e_now == null ? '–' : Math.round(r.e_now) + '★'}</small><b class="${d >= 0 ? 'text-green' : 'text-red'}">${esSigned(Math.round(d * 100), 0)} % pleno</b></div>`; };
   return `<div class="es-alt ${cls}"><div class="es-alt-h"><i class="ti ${icon}"></i><b>${title}</b><small>${a.gain_w != null ? `${esSigned(Math.round(a.gain_w * 100), 0)} % de ganar · ` : ''}${esSigned(a.gain_s, 1)}★</small></div>
     <div class="small">${esAltText(a)}</div>
     ${a.swaps.length ? `<details class="mt-1"><summary class="es-more">Ver qué cambia respecto al plan 1</summary><div class="mt-1">${a.swaps.map(s => `<div class="es-sw">${s.rows.map(move).join('')}</div>`).join('')}</div></details>` : ''}</div>`;
@@ -213,8 +228,8 @@ function esChatBlocks(p) {
   for (let i = 0; i < rows.length; i += ES_CHAT_SIZE) out.push(rows.slice(i, i + ES_CHAT_SIZE));
   return out;
 }
-const esChatHit = a => a.phase === 2 ? `2.º ataque al ${a.b_pos}` : `al ${a.b_pos}`;
-const esChatText = (rows, lines) => rows.map(r => `@${r.a} -> ${r.hits.map(esChatHit).join(' y ')}`).join(lines ? '\n' : ' | ');
+const esChatHit = a => a.phase === 2 ? `${a.b_pos} (2.º)` : `${a.b_pos}`;      // corto: el chat tiene límite de caracteres
+const esChatText = (rows, lines) => rows.map(r => `@${r.a} -> ${r.hits.map(esChatHit).join(' y ')}`).join(lines ? '\n' : ' • ');      // con la barra, «al 1 |» se leía como 11 en la fuente del juego
 function esChat(v) {
   const plans = (v.plans || []).filter(p => (esPick(p) ? p.alt : p).assign.length);
   if (!plans.length) return `<div class="card-body">${empty('No hay ataques que avisar')}</div>`;
@@ -226,7 +241,7 @@ function esChat(v) {
       <button class="btn btn-sm ${done ? 'btn-ghost-success' : 'btn-primary'} ms-auto" type="button" data-chat="${esc(key)}"><i class="ti ${done ? 'ti-check' : 'ti-copy'} me-1"></i>${done ? 'Copiado' : 'Copiar'}</button></div><pre class="es-pre" dir="ltr">${esc(text)}</pre></div>`; };
   return `<div class="card-body">
     <div class="btn-group mb-2" role="group" aria-label="Plan que se avisa"><button type="button" class="btn btn-sm ${S.chatAlt ? 'btn-ghost-secondary' : 'btn-primary'}" data-chat-plan="0"><i class="ti ti-trophy me-1"></i>Plan 1: ganar</button><button type="button" class="btn btn-sm ${S.chatAlt ? 'btn-primary' : 'btn-ghost-secondary'}" data-chat-plan="1"><i class="ti ti-users me-1"></i>Plan 2: todos atacan</button></div>
-    <div class="d-flex flex-wrap align-items-center gap-2 mb-2"><span class="small text-secondary">${lines ? 'Una línea por jugador.' : 'Todo en una línea, separado por barras.'}</span><button class="btn btn-sm btn-ghost-secondary ms-auto" type="button" data-chat-mode>${lines ? 'Pasar a una sola línea' : 'Poner un jugador por línea'}</button></div>
+    <div class="d-flex flex-wrap align-items-center gap-2 mb-2"><span class="small text-secondary">${lines ? 'Una línea por jugador.' : 'Todo en una línea, separado por puntos (•).'}</span><button class="btn btn-sm btn-ghost-secondary ms-auto" type="button" data-chat-mode>${lines ? 'Pasar a una sola línea' : 'Poner un jugador por línea'}</button></div>
     ${plans.map((p, i) => `<details class="es-plan" ${i === 0 ? 'open' : ''}><summary><span class="es-day-h"><b>${esTitle(p)} · ${esB(p.rival_name)}</b><small>${plural(new Set((esPick(p) ? p.alt : p).assign.map(a => a.a_tag)).size, 'aviso', 'avisos')}${esPick(p) ? ' · plan 2' : ' · plan 1'}${p.known ? '' : ' · alineación estimada'}</small></span><i class="ti ti-chevron-down es-chev"></i></summary>
       <div class="es-body">${p.known ? '' : '<div class="es-note mb-2 mt-0"><i class="ti ti-alert-triangle"></i>Esta ronda aún no está publicada: los números pueden cambiar. Mejor enviarlos cuando empiece la preparación.</div>'}${esChatBlocks(p).map((rows, b) => block(p, rows, b)).join('')}</div></details>`).join('')}</div>`;
 }
@@ -312,16 +327,16 @@ function esHit(r) {
   const [i, c, t] = ES_TONE[r.tone];
   return `<div class="es-hit"><span class="es-hit-who" title="${esc(r.a)} a ${esc(r.b)}"><b>${r.a_pos}.</b> ${esB(r.a)}<i class="ti ti-arrow-right"></i><b>${r.b_pos}.</b> ${esB(r.b)}</span><span class="es-hit-p">${Math.round(r.p3 * 100)} %</span><span class="es-hit-r">${esStarsTxt(r.stars)}<small>${num(r.pct)} %</small></span><i class="ti ${i} ${c}" title="${t}" aria-label="${t}"></i></div>`;
 }
-const esGap = t => esSigned(+(t.stars - t.e).toFixed(1), 1) + '★';
+const esGap = t => esSigned(t.stars - Math.round(t.e), 0) + '★';
 function esBattle(b) {
   const live = b.state === 'inWar', left = (b.state === 'preparation' ? b.start : b.ends) - Date.now() / 1000, x = b.before, n = b.now;
-  const side = (s, right) => `<div class="es-bat-s ${right ? 'r' : ''}"><b><bdi>${esc(s.name)}</bdi></b><small>${s.attacks} de ${s.max} ataques · ${dec(s.pct, 1)} %</small></div>`;
+  const side = (s, right) => `<div class="es-bat-s ${right ? 'r' : ''}"><b><bdi>${esc(s.name)}</bdi></b><small>${s.attacks} de ${s.max} ataques · ${clanPct(s.pct, b.size, b.cwl)}</small></div>`;
   return `<div class="card-body"><div id="esBattle">
     <div class="es-bat-top"><span class="badge ${live ? 'bg-green-lt' : 'bg-blue-lt'}">${live ? 'En juego' : 'En preparación'}</span><span>${b.cwl ? esRound(b.round) : 'Guerra normal'} · ${b.size} contra ${b.size}${b.per > 1 ? ` · ${b.per} ataques cada uno` : ''}</span><span>${left > 0 ? `${live ? 'Acaba' : 'Empieza'} en ${fmtMin(left)}` : 'Acaba de terminar'}</span></div>
     <div class="es-bat-score">${side(b.us)}<div class="es-bat-n">${b.us.stars}<span>–</span>${b.them.stars}</div>${side(b.them, true)}</div>
     ${x ? `<div class="es-tiles"><div><small>Ganar, antes de empezar</small><b>${esPct(x.win)}</b><small>${dec(x.us, 0)}★ frente a ${dec(x.them, 0)}★</small></div>
       ${n ? `<div><small>Ganar, ahora mismo</small><b>${esPct(n.win)}</b><small>acabaría ${dec(n.us, 0)}★ a ${dec(n.them, 0)}★</small></div>` : ''}
-      ${b.t?.n ? `<div><small>Plenos hechos</small><b>${b.t.triples}</b><small>se esperaban ${dec(b.t.p3, 1)}</small></div><div><small>Frente a lo esperado</small><b>${esGap(b.t)}</b><small>en ${plural(b.t.n, 'ataque', 'ataques')}</small></div>` : ''}</div>`
+      ${b.t?.n ? `<div><small>Plenos hechos</small><b>${b.t.triples}</b><small>se esperaban ${dec(b.t.p3, 0)}</small></div><div><small>Frente a lo esperado</small><b>${esGap(b.t)}</b><small>en ${plural(b.t.n, 'ataque', 'ataques')}</small></div>` : ''}</div>`
       : '<div class="es-note mt-0"><i class="ti ti-clock"></i>La previsión de esta guerra llegará con la siguiente recogida: se hace antes de ver sus ataques.</div>'}
     ${b.hits?.length ? `<details class="mt-2" ${S.hitsOpen ? 'open' : ''} data-hits><summary class="es-more">Ver ${plural(b.hits.length, 'ataque hecho', 'ataques hechos')}: previsto y resultado</summary><div class="mt-1">${ES_HIT_HEAD}${b.hits.slice().reverse().map(esHit).join('')}</div></details>` : ''}
     <div class="small text-secondary mt-2"><i class="ti ti-clock me-1"></i>${b.fresh ? `En directo: actualizado a las ${new Date(b.ts * 1000).toLocaleTimeString('es-ES', {hour: '2-digit', minute: '2-digit'})}` : `Datos de la recogida del ${esWhen(b.ts)}`}.</div></div></div>`;
@@ -332,22 +347,22 @@ const fechaApi = e => e ? `${String(e).slice(6, 8)}/${String(e).slice(4, 6)}` : 
 function esPlanMap(mp) {
   const them = new Map(mp.them.map(x => [x.pos, x])), n = Math.max(mp.us.length, mp.them.length);
   const left = m => !m ? '<div class="es-map-c es-map-empty">–</div>' : `<div class="es-map-c"><div class="es-map-n"><b>${m.pos}.</b> <bdi>${esc(m.name)}</bdi><small>TH${m.th}</small></div>
-    <div class="es-map-s">${m.plan.length ? plural(m.plan.length, 'ataque previsto', 'ataques previstos') : 'sin ataque previsto'}</div><div class="es-map-a">${m.plan.map(a => `<span class="es-chip es-chip-${a.p3 >= .85 ? 3 : a.p3 >= .5 ? 2 : 1}">→${a.to} · ${Math.round(a.p3 * 100)} %<small>${dec(a.e, 1)}★</small></span>`).join('')}</div></div>`;
+    <div class="es-map-s">${m.plan.length ? plural(m.plan.length, 'ataque previsto', 'ataques previstos') : 'sin ataque previsto'}</div><div class="es-map-a">${m.plan.map(a => `<span class="es-chip es-chip-${a.p3 >= .85 ? 3 : a.p3 >= .5 ? 2 : 1}">→${a.to} · ${Math.round(a.p3 * 100)} %<small>${starsPct(a.e, a.pct)}</small></span>`).join('')}</div></div>`;
   const right = m => !m ? '<div class="es-map-c es-map-empty">–</div>' : `<div class="es-map-c"><div class="es-map-n"><b>${m.pos}.</b> <bdi>${esc(m.name)}</bdi><small>TH${m.th}</small></div>
-    <div class="es-map-s">${m.exp ? `se esperaban ${dec(m.exp.e, 1)}★ · ${Math.round(m.exp.p3 * 100)} % de pleno` : 'sin rival previsto'}</div>${m.exp ? `<div class="es-map-a"><span class="es-chip">la ataca el ${m.exp.by}</span></div>` : ''}</div>`;
+    <div class="es-map-s">${m.exp ? `se esperaban ${starsPct(m.exp.e, m.exp.pct)} · ${Math.round(m.exp.p3 * 100)} % de pleno` : 'sin rival previsto'}</div>${m.exp ? `<div class="es-map-a"><span class="es-chip">la ataca el ${m.exp.by}</span></div>` : ''}</div>`;
   const rows = Array.from({length: n}, (_, i) => { const a = mp.us[i]; return `<div class="es-map-r">${left(a)}<i class="ti ti-arrow-right text-secondary"></i>${right(them.get(a?.pos ?? i + 1))}</div>`; }).join('');
-  return `<div class="es-map"><div class="small text-secondary mb-1">Plan de ${mp.goal === 'triples' ? 'más plenos' : mp.goal === 'stars' ? 'más estrellas' : 'ganar la guerra'}: ${dec(mp.stars, 0)}★ y ${dec(mp.triples, 1)} plenos previstos.</div>${rows}</div>`;
+  return `<div class="es-map"><div class="small text-secondary mb-1">Plan de ${mp.goal === 'triples' ? 'más plenos' : mp.goal === 'stars' ? 'más estrellas' : 'ganar la guerra'}: ${dec(mp.stars, 0)}★ y ${dec(mp.triples, 0)} plenos previstos.</div>${rows}</div>`;
 }
 function esPastMaps(x) {
   if (!x.map_plan && !x.map_end) return '';
   return `<details class="es-past-map mt-2"><summary class="es-more">Mapa de la guerra: previsto y final</summary>
     ${x.map_plan ? `<div class="es-h mt-2">Previsto antes del primer ataque</div>${esPlanMap(x.map_plan)}` : '<div class="small text-secondary mt-2">El mapa previsto empezó a guardarse después de esta guerra.</div>'}
-    ${x.map_end ? `<div class="es-h mt-3">Mapa final</div>${esMap({map: x.map_end, us: x.us, them: x.them}).replace(' id="esMap"', '')}` : ''}</details>`;
+    ${x.map_end ? `<div class="es-h mt-3">Mapa final</div>${esMap({map: x.map_end, us: x.us, them: x.them, size: x.size, cwl: x.kind === 'cwl'}).replace(' id="esMap"', '')}` : ''}</details>`;
 }
 function esPastRow(x, open) {
   const r = {win: 'Ganada', lose: 'Perdida', tie: 'Empatada'}[x.result], b = x.before, c = {win: 'bg-green-lt', lose: 'bg-red-lt', tie: 'bg-secondary-lt'}[x.result];
   return `<details class="es-plan" ${open ? 'open' : ''}><summary><span class="es-day-h"><b>${esPastTitle(x)} · ${esB(x.them.name)}</b><small><span class="badge ${c}">${r} ${x.us.stars}-${x.them.stars}</span> · se preveía ${esPct(b.win)} de ganar y ${dec(b.us, 0)}★${x.partial ? ' · datos parciales' : ''}</small></span><i class="ti ti-chevron-down es-chev"></i></summary>
-    <div class="es-body"><div class="es-tiles"><div><small>Estrellas</small><b>${x.us.stars}</b><small>previstas ${dec(b.us, 1)} (${num(b.us_lo)}-${num(b.us_hi)})</small></div><div><small>Del rival</small><b>${x.them.stars}</b><small>previstas ${dec(b.them, 1)}</small></div><div><small>Plenos</small><b>${x.t.triples}</b><small>se esperaban ${dec(x.t.p3, 1)}</small></div><div><small>Ataques usados</small><b>${x.us.attacks}</b><small>de ${x.us.max}</small></div></div>
+    <div class="es-body">${x.check ? chkHtml(x.check, [x.us.name, x.them.name]) : ''}<div class="es-tiles mt-2"><div><small>Estrellas</small><b>${x.us.stars}</b><small>previstas ${starsTot(b.us, b.us_pct, x.size, x.kind === 'cwl')} (${num(b.us_lo)}-${num(b.us_hi)})</small></div><div><small>Del rival</small><b>${x.them.stars}</b><small>previstas ${starsTot(b.them, b.them_pct, x.size, x.kind === 'cwl')}</small></div><div><small>Plenos</small><b>${x.t.triples}</b><small>se esperaban ${dec(x.t.p3, 0)}</small></div><div><small>Ataques usados</small><b>${x.us.attacks}</b><small>de ${x.us.max}</small></div></div>
     ${x.rows.length ? `<div class="es-h">Cada ataque</div>${ES_HIT_HEAD}${x.rows.map(esHit).join('')}` : ''}${x.partial ? '<div class="small text-secondary mt-1">La guerra terminó entre dos recogidas: el marcador es el final, pero pueden faltar sus últimos ataques.</div>' : ''}${esPastMaps(x)}</div></details>`;
 }
 // la guerra que se está jugando, arriba del histórico: su mapa previsto ya existe; el final llega al terminar
@@ -363,9 +378,10 @@ function esPast(d) {
   const s = d.summary, list = d.past || [], name = d.past_kind === 'war' ? ['guerra', 'guerras'] : ['ronda', 'rondas'], now = esPastLive(d.battle);
   if (!list.length) return `<div class="card-body">${now ? `<div class="es-h">En curso</div>${now}` : ''}${empty(`Aún no ha terminado ninguna ${name[0]} desde que se guardan las previsiones`)}</div>`;
   return `<div class="card-body">${now ? `<div class="es-h">En curso</div>${now}` : ''}
-    ${s ? `<div class="es-tiles"><div><small>Plenos</small><b>${num(s.triples)}</b><small>previstos ${dec(s.p3, 1)}</small></div><div><small>Estrellas en ataques</small><b>${num(s.stars)}</b><small>previstas ${dec(s.e, 1)}</small></div><div><small>Ganador acertado</small><b>${s.right} de ${s.called}</b><small>${name[1]} con favorito</small></div><div><small>Error por guerra</small><b>${dec(s.stars_err, 1)}★</b><small>total del clan</small></div></div>
+    ${s ? `<div class="es-tiles"><div><small>Plenos</small><b>${num(s.triples)}</b><small>previstos ${dec(s.p3, 0)}</small></div><div><small>Estrellas en ataques</small><b>${num(s.stars)}</b><small>previstas ${dec(s.e, 0)}</small></div><div><small>Ganador acertado</small><b>${s.right} de ${s.called}</b><small>${name[1]} con favorito</small></div><div><small>Error por guerra</small><b>${dec(s.stars_err, 0)}★</b><small>total del clan</small></div></div>
     <details class="mt-1"><summary class="es-more">¿Se cumple lo que dice el %?</summary><table class="xd-t mt-1"><thead><tr><th>Decía</th><th>Pasó</th><th>Ataques</th></tr></thead><tbody>${s.bins.map(b => `<tr><td>${Math.round(b.says * 100)} %</td><td><b>${Math.round(b.real * 100)} %</b></td><td>${num(b.n)}</td></tr>`).join('')}</tbody></table>${s.n < 300 ? `<div class="small text-secondary mt-1">Con ${num(s.n)} ataques los tramos aún bailan mucho: será más fiable al ir sumando guerras.</div>` : ''}</details>
-    <details class="mt-1"><summary class="es-more">Quién rinde por encima o por debajo de lo previsto</summary><table class="xd-t mt-1"><thead><tr><th>Cuenta</th><th>Plenos</th><th>Previstos</th><th>Estrellas</th></tr></thead><tbody>${s.players.map(p => `<tr><td>${esc(p.name)}<small>${plural(p.n, 'ataque', 'ataques')}</small></td><td>${p.triples}</td><td>${dec(p.p3, 1)}</td><td><b class="${p.gap > 0 ? 'text-green' : p.gap < 0 ? 'text-red' : ''}">${esSigned(p.gap, 1)}</b></td></tr>`).join('')}</tbody></table></details>` : ''}
+    <details class="mt-1"><summary class="es-more">Quién rinde por encima o por debajo de lo previsto</summary><table class="xd-t mt-1"><thead><tr><th>Cuenta</th><th>Plenos</th><th>Previstos</th><th>Estrellas</th><th>Previstas</th></tr></thead><tbody>${s.players.map(p => { const g = p.stars - Math.round(p.e);
+      return `<tr><td>${esc(p.name)}<small>${plural(p.n, 'ataque', 'ataques')}</small></td><td>${p.triples}</td><td>${dec(p.p3, 0)}</td><td><b class="${g > 0 ? 'text-green' : g < 0 ? 'text-red' : ''}">${p.stars}★</b></td><td>${Math.round(p.e)}★</td></tr>`; }).join('')}</tbody></table></details>` : ''}
     <div class="es-h">${name[1][0].toUpperCase() + name[1].slice(1)} jugadas</div>${list.map((x, i) => esPastRow(x, i === 0)).join('')}
     ${s && s.wars > list.length ? `<div class="small text-secondary mt-1">Se enseñan las ${list.length} últimas de ${s.wars}.</div>` : ''}</div>`;
 }
@@ -467,7 +483,7 @@ function esMap(b) {
   const gotUs = best(m.them), gotThem = best(m.us);
   const rows = Array.from({length: n}, (_, i) => { const a = m.us[i], b = them.get(a?.pos ?? i + 1);
     return `<div class="es-map-r">${esMapSide(a, m.per, a && gotUs[a.pos])}<i class="ti ti-arrows-horizontal text-secondary"></i>${esMapSide(b, m.per, b && gotThem[b.pos])}</div>`; }).join('');
-  const side = (s, right) => `<div class="es-bat-s ${right ? 'r' : ''}"><b><bdi>${esc(s.name)}</bdi></b><small>${s.attacks} de ${s.max} ataques · ${dec(s.pct, 1)} %</small></div>`;
+  const side = (s, right) => `<div class="es-bat-s ${right ? 'r' : ''}"><b><bdi>${esc(s.name)}</bdi></b><small>${s.attacks} de ${s.max} ataques · ${clanPct(s.pct, b.size, b.cwl)}</small></div>`;
   return `<div id="esMap" class="card-body es-map"><div class="es-bat-score es-map-score">${side(b.us)}<div class="es-bat-n">${b.us.stars}<span>–</span>${b.them.stars}</div>${side(b.them, true)}</div>${rows}</div>`;
 }
 // en escritorio, el mapa va a la derecha y se queda a la vista; en el móvil, como una sección más tras la batalla
@@ -527,14 +543,17 @@ function esAdminSection(a) {
   const l = a.liga; if (!l) return '';
   return sec('aliga', 'Liga: cupos y atacantes', '', `<div class="card-body"><form id="adminLiga">
     <div class="d-flex flex-wrap gap-3 mb-3"><label>Plazas de ascenso<input class="form-control mt-1" style="width:7rem" type="number" min="0" max="4" id="ligaUp" value="${l.cfg.promote ?? ''}" placeholder="${l.zones.promote}"></label><label>Plazas de descenso<input class="form-control mt-1" style="width:7rem" type="number" min="0" max="4" id="ligaDown" value="${l.cfg.demote ?? ''}" placeholder="${l.zones.demote}"></label></div>
-    <div class="fw-medium mb-1">Cuentas que no atacarán</div><div class="small text-secondary mb-2">Las marcadas no cuentan para el máximo ni para la previsión. Quien lleva 3 guerras sin atacar sale marcado solo: desmárcalo si sí va a atacar.</div>
-    <div class="es-checks">${l.roster.map(m => `<label class="form-check"><input class="form-check-input" type="checkbox" data-tag="${esc(m.tag)}" data-auto="${m.auto ? 1 : 0}" ${m.inactive ? 'checked' : ''}><span class="form-check-label">${esc(m.name)} <small class="text-secondary">TH${m.th} · ${m.used} de ${m.wars}</small></span></label>`).join('')}</div>
+    <div class="fw-medium mb-1">Quién atacará</div><div class="small text-secondary mb-2">Por defecto cada cuenta ataca según su participación en ligas y guerras normales (lo reciente pesa más). «Atacará seguro» la pone al 98 %: úsalo cuando sepas algo que los datos no saben. «No atacará» la quita de la previsión. Quien lleva 3 guerras de esta liga sin atacar sale como «No atacará» solo.</div>
+    <div class="es-who">${l.roster.map(m => { const st = m.inactive ? 'no' : m.sure ? 'si' : '';
+      return `<label class="es-who-r"><span class="text-truncate"><b>${esc(m.name)}</b> <small class="text-secondary">TH${m.th ?? '?'} · ataca ${Math.round((m.p ?? 0) * 100)} %${m.auto ? ' · 3 sin atacar' : ''}</small></span>
+        <select class="form-select form-select-sm" data-who="${esc(m.tag)}" data-auto="${m.auto ? 1 : 0}" aria-label="Si ${esc(m.name)} atacará"><option value="" ${st === '' ? 'selected' : ''}>Según su historial</option><option value="si" ${st === 'si' ? 'selected' : ''}>Atacará seguro</option><option value="no" ${st === 'no' ? 'selected' : ''}>No atacará</option></select></label>`; }).join('')}</div>
     <button class="btn btn-primary mt-3">Guardar y recalcular</button></form></div>`, true);
 }
 function esAdminWire(done, fail) {
   const f = document.getElementById('adminLiga'); if (!f) return;
   f.onsubmit = e => { e.preventDefault(); const si = [], no = [];
-    f.querySelectorAll('[data-tag]').forEach(c => { const auto = c.dataset.auto === '1'; if (c.checked && !auto) no.push(c.dataset.tag); if (!c.checked && auto) si.push(c.dataset.tag); });
+    f.querySelectorAll('[data-who]').forEach(c => { const auto = c.dataset.auto === '1', v = c.value;
+      if (v === 'si') si.push(c.dataset.who); else if (v === 'no' && !auto) no.push(c.dataset.who); else if (v === '' && auto) si.push(c.dataset.who); });
     const btn = f.querySelector('button'); btn.disabled = true; watchProgress(4000);
     api('api/liga', {promote: $('ligaUp').value, demote: $('ligaDown').value, si, no}).then(done('Liga recalculada')).catch(fail).finally(() => { btn.disabled = false; }); };
 }

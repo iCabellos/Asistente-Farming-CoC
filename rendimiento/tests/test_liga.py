@@ -1158,7 +1158,8 @@ def test_real_snapshot():
     check_view(v, L)
     assert v["inactive"] == ["Miguel_YT"] and v["needs"]["max"] == 126
     rows = {r["pos"]: r for r in v["needs"]["rows"]}
-    assert rows[1]["status"] == "descartado" and rows[2]["status"] == "posible" and rows[3]["status"] == "asegurado"
+    # «en la práctica» pide las dos simulaciones: si atacan todos, el 4º aún sale alguna vez, así que 3º o mejor queda posible
+    assert rows[1]["status"] == "descartado" and rows[2]["status"] == "posible" and rows[3]["status"] in ("asegurado", "posible") and rows[4]["status"] == "asegurado"
     assert rows[2]["rival"] == "Best Bax"
     print(f"  liga real: 2º al {rows[2]['prob'] * 100:.1f} %, previsión {v['needs']['expected']}★, error de la previsión {v['backtest']}")
 

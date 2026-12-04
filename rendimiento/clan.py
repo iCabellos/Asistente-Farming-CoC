@@ -405,6 +405,10 @@ def db():
     c = sqlite3.connect(almacen.ruta_db(), timeout=30)
     c.row_factory = sqlite3.Row
     c.executescript(SCHEMA)
+    cols = {r[1] for r in c.execute("PRAGMA table_info(war_use)")}
+    for col, kind in (("pos", "INT"), ("size", "INT"), ("clan", "TEXT")):      # bases de antes: se completan al volver a pedir el historial
+        if col not in cols:
+            c.execute(f"ALTER TABLE war_use ADD COLUMN {col} {kind}")
     return c
 
 
@@ -844,7 +848,9 @@ def fetch_league(c, tag, league, progress=None):
 def store_history(c, tag, rows, usage, now):
     c.executemany("INSERT OR REPLACE INTO book VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                   [(r["a"], r["d"], r["end"], r["ord"], r["a_th"], r["d_th"], r["a_pos"], r["d_pos"], r["size"], r["cwl"], r["stars"], r["pct"], r["fresh"], r["clan"]) for r in rows])
-    c.executemany("INSERT OR REPLACE INTO war_use VALUES(?,?,?,?,?)", [(u["tag"], u["end"], u["cwl"], u["per"], u["used"]) for u in usage])
+    c.executemany("INSERT OR REPLACE INTO war_use(tag,end_ts,cwl,per,used,pos,size,clan) VALUES(?,?,?,?,?,?,?,?)",
+                  [(u["tag"], u["end"], u["cwl"], u["per"], u["used"], u.get("pos") or 0, u.get("size") or 0, u.get("clan") or "") for u in usage])
+    c.execute("UPDATE war_use SET clan='' WHERE tag=? AND clan IS NULL", (tag,))      # lo que el historial ya no trae: no se vuelve a pedir
     c.execute("INSERT OR REPLACE INTO intel VALUES(?,?)", (tag, now))
 
 
@@ -883,7 +889,8 @@ def refresh_intel(c, tags, progress=None, seconds=INTEL_SECONDS):
         finally:
             tick()
     old_v = sorted((t for t in tags if now - last_v.get(t, 0) > VILLAGE_DAYS * 86400), key=lambda t: last_v.get(t, 0))
-    old_h = sorted((t for t in tags if now - last_h.get(t, 0) > HISTORY_DAYS * 86400), key=lambda t: last_h.get(t, 0))
+    bare = {r[0] for r in c.execute("SELECT DISTINCT tag FROM war_use WHERE clan IS NULL")}      # guardado sin puesto ni clan: se repide una vez
+    old_h = sorted((t for t in tags if now - last_h.get(t, 0) > HISTORY_DAYS * 86400 or t in bare), key=lambda t: (t not in bare, last_h.get(t, 0)))
     on("aldeas")
     with ThreadPoolExecutor(6) as ex:
         villages = [x for x in ex.map(village, old_v) if x]
@@ -896,15 +903,35 @@ def refresh_intel(c, tags, progress=None, seconds=INTEL_SECONDS):
     return len(villages), len(hist)
 
 
+def excuse(rows, usage):
+    """Guerra normal sin atacar, pero con su espejo y todas las aldeas de debajo ya en pleno: no tenía nada que hacer y
+    no cuenta como fallo. Los plenos salen de los ataques conocidos de sus compañeros en esa guerra."""
+    tri = {}
+    for r in rows:
+        if not r["cwl"] and r["stars"] == 3 and r.get("clan") and r.get("d_pos"):
+            tri.setdefault((r["clan"], int(r["end"])), set()).add(r["d_pos"])
+    for u in usage:
+        u["excused"] = bool(not u["cwl"] and not u["used"] and u.get("pos") and u.get("size") and u.get("clan")
+                            and all(p in tri.get((u["clan"], int(u["end"])), ()) for p in range(u["pos"], u["size"] + 1)))
+
+
 def league_data(c):
     """Todo lo conocido para entrenar el modelo. La memoria de ataques sobrevive a los cambios de clan."""
     keys = ("a", "d", "end", "ord", "a_th", "d_th", "a_pos", "d_pos", "size", "cwl", "stars", "pct", "fresh", "clan")
     rows = [dict(zip(keys, r)) for r in c.execute("SELECT a,d,end_ts,ord,a_th,d_th,a_pos,d_pos,size,cwl,stars,pct,fresh,clan FROM book")]
-    usage = [dict(zip(("tag", "end", "cwl", "per", "used"), r)) for r in c.execute("SELECT tag,end_ts,cwl,per,used FROM war_use")]
+    usage = [dict(zip(("tag", "end", "cwl", "per", "used", "pos", "size", "clan"), r)) for r in c.execute("SELECT tag,end_ts,cwl,per,used,pos,size,clan FROM war_use")]
+    # la asistencia también sale de las guerras del clan guardadas: el historial de ClashKing puede no tenerlas todas
+    seen = {(u["tag"], int(u["end"])) for u in usage}
+    dup, partial = war_quality(c)
+    for r in c.execute("""SELECT p.player, p.end_ts, p.kind, p.per, p.clan_tag, (SELECT COUNT(*) FROM hits h WHERE h.player=p.player AND h.end_ts=p.end_ts AND h.side='attack') n,
+                          p.pos, p.size FROM plays p"""):
+        if (r[0], int(r[1])) not in seen and (r[4], r[1]) not in dup and (r[4], r[1]) not in partial:
+            usage.append({"tag": r[0], "end": r[1], "cwl": int(r[2] == "cwl"), "per": r[3] or (1 if r[2] == "cwl" else 2), "used": r[5], "pos": r[6], "size": r[7], "clan": r[4]})
+    excuse(rows, usage)
     villages = {r["tag"]: json.loads(r["data"]) for r in c.execute("SELECT tag, data FROM village")}
     saved = meta_get(c, "model_hp", {})
     fresh = bool(saved) and len(rows) < saved.get("rows", 0) * 1.05    # se vuelve a afinar cuando hay un 5 % más de ataques
-    return {"rows": rows, "usage": usage, "villages": villages, "hp": saved.get("hp") if fresh else None}
+    return {"rows": rows, "usage": usage, "villages": villages, "hp": saved.get("hp") if fresh else None, "strength": saved.get("strength")}
 
 
 def build_league(c, tag, L, progress=None):
@@ -920,6 +947,8 @@ def build_league(c, tag, L, progress=None):
         saved = {**saved, "rows": info.get("rows", 0), "hp": info["hp"]}
     if info.get("calib") is not None:
         saved = {**saved, "sigma": info.get("war_sigma"), "calib": info["calib"]}
+    if info.get("strength"):          # si el nivel y los héroes mejoran el acierto: lo usan también los entrenamientos rápidos
+        saved = {**saved, "strength": info["strength"]["used"]}
     meta_set(c, "model_hp", saved)
     return view
 
@@ -1013,7 +1042,7 @@ def refresh_forecasts(c, tag, on):
         if not snap or snap["sig"] != prediccion.signature(war):      # si cambió la alineación se repite: sigue usando solo lo anterior
             if time.time() > stop:
                 continue
-            snap = prediccion.forecast(war, tag, data, seed=f"{tag}|{r['end_ts']}", inactive=() if ended else skip)
+            snap = prediccion.forecast(war, tag, data, seed=f"{tag}|{r['end_ts']}", inactive=() if ended else skip, sure=() if ended else set(cfg.get("si") or ()))
         with c:
             if ended:        # ya no hace falta seguirla: solo se conserva lo que se dijo y cómo salió
                 c.execute("UPDATE battles SET forecast=?, review=? WHERE end_ts=?", (json.dumps({"before": snap["before"]}), json.dumps(prediccion.finished(war, snap), ensure_ascii=False), r["end_ts"]))
@@ -1061,6 +1090,7 @@ def past_reviews(c):
                 x["map_end"] = prediccion.war_map(prediccion.standard(t, x["us"]["tag"], r["kind"]))
             except (KeyError, TypeError, ValueError):
                 pass
+        x["check"] = prediccion.check(x)
         out.append(x)
     return out
 
@@ -1759,7 +1789,35 @@ def league_forecast(c, tag):
     v = meta_get(c, f"liga:{tag}")
     if not v or "days" not in v:
         return None
-    return {k: v.get(k) for k in ("state", "season", "league", "rounds_total", "rounds_done", "us_name", "zones", "ranks", "days", "forecast", "cover", "ts")} | {"off": meta_get(c, f"liga_off:{tag}", False), "error": meta_get(c, f"liga_error:{tag}")}
+    out = {k: v.get(k) for k in ("state", "season", "league", "rounds_total", "rounds_done", "us_name", "zones", "ranks", "days", "forecast", "scen", "cover", "ts")}
+    checks = league_checks(c, v.get("ts") or time.time())
+    for days in [out.get("days") or []] + [s.get("days") or [] for s in (out.get("scen") or {}).values()]:
+        for d in days:
+            d.setdefault("size", v.get("size"))        # previsiones guardadas antes de llevar el tamaño de cada guerra
+            if d.get("state") in ("warEnded", "inWar") and d.get("rival") in checks:
+                d["check"] = checks[d["rival"]]
+    out["model"] = {k: (v.get("model") or {}).get(k) for k in ("auc", "calib", "strength", "pct", "rows")}
+    return {**out, "off": meta_get(c, f"liga_off:{tag}", False), "error": meta_get(c, f"liga_error:{tag}")}
+
+
+def league_checks(c, ts):
+    """Previsto frente a obtenido de cada día de la liga, por rival: lo que se dijo antes de empezar cada guerra (guardado
+    sin tocar) y lo que salió. La guerra en juego, con lo hecho hasta ahora."""
+    out = {}
+    for r in c.execute("SELECT review FROM battles WHERE kind='cwl' AND review IS NOT NULL AND end_ts BETWEEN ? AND ? ORDER BY end_ts", (ts - 10 * 86400, ts + 3 * 86400)):
+        try:
+            x = json.loads(r["review"])
+            k = prediccion.check(x)
+            if k:
+                out[x["them"]["tag"]] = k
+        except (KeyError, TypeError, ValueError):
+            continue
+    b = meta_get(c, "battle_now")
+    if b and b.get("cwl") and b.get("state") == "inWar":
+        k = prediccion.check(b, ended=False)
+        if k:
+            out[b["them"]["tag"]] = k
+    return out
 
 
 def month_of(ts):

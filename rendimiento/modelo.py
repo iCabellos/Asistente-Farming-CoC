@@ -41,9 +41,11 @@ PRIOR_L2 = .3
 STEPS, LR = 700, .04
 USE_HALF_DAYS = 60        # medido: con esta memoria se predice mejor quién atacará
 BINS = [k for k in range(-D_LIMIT, D_LIMIT + 1) if k != 0]
-NAMES = [f"d{k}" for k in BINS] + ["t", "t2", "cwl", "fresh", "cwl_up", "t_eq", "t_up", "form_a", "form_d", "pos_same", "eq_gap"]
+NAMES = [f"d{k}" for k in BINS] + ["t", "t2", "cwl", "fresh", "cwl_up", "t_eq", "t_up", "form_a", "form_d", "pos_same", "eq_gap", "hero_a", "hero_d", "exp_a", "exp_d"]
+STRENGTH = ("hero_sum", "exp")     # fuerza de la aldea frente a otras de su TH: entra solo si mejora el acierto (ver train)
+PCT_N, PCT_K = 20, 6      # destrucción: últimos ataques/defensas que se miran y cuánto se encogen hacia la media
 # Punto de partida: ajuste con 11.883 ataques reales (se calcula con scripts de investigación, no a mano)
-PRIOR = {"beta": [-5.96, -4.6, -3.38, -2.26, -1.09, .74, 1.77, 2.69, 3.62, 4.5, .72, .27, .08, .15, .32, -1.09, -1.51, 4.18, 2.42, .37, .14],
+PRIOR = {"beta": [-5.96, -4.6, -3.38, -2.26, -1.09, .74, 1.77, 2.69, 3.62, 4.5, .72, .27, .08, .15, .32, -1.09, -1.51, 4.18, 2.42, .37, .14, 0.0, 0.0, 0.0, 0.0],
          "th": [3.6, 1.49, .01], "pct": {"0": 31.0, "1": 67.0, "2": 78.0, "3": 100.0}, "use": .8, "war_sigma": .33}
 
 
@@ -67,7 +69,8 @@ def rows_from_history(tag, items):
         cwl, size = w.get("type") == "cwl", w.get("teamSize") or 15
         clan = (w.get("clan") or {}).get("tag")
         attacks = w.get("attacks") or []
-        usage.append({"tag": tag, "end": end, "cwl": int(cwl), "per": w.get("attacksPerMember") or (1 if cwl else 2), "used": len(attacks)})
+        usage.append({"tag": tag, "end": end, "cwl": int(cwl), "per": w.get("attacksPerMember") or (1 if cwl else 2), "used": len(attacks),
+                      "pos": me.get("mapPosition") or 0, "size": size, "clan": clan or ""})
         for a in attacks:
             e = a.get("player") or {}
             if e.get("tag") and me.get("townhallLevel") and e.get("townhallLevel"):
@@ -138,6 +141,30 @@ def equip_z(villages):
     return out
 
 
+def strength_z(villages, field):
+    """Un dato de la aldea (suma de niveles de héroes, nivel de la cuenta…) comparado con los del mismo ayuntamiento:
+    no es lo mismo un TH19 de nivel 240 que uno de nivel 150."""
+    by = defaultdict(list)
+    for v in villages.values():
+        if v.get("th") and v.get(field) is not None:
+            by[v["th"]].append(v[field])
+    out = {}
+    for t, v in villages.items():
+        th, x = v.get("th"), v.get(field)
+        if not th or x is None:
+            continue
+        pool = by[th] if len(by[th]) >= 10 else [y for k, ys in by.items() if abs(k - th) <= 1 for y in ys]
+        m = sum(pool) / len(pool)
+        sd = (sum((y - m) ** 2 for y in pool) / len(pool)) ** .5
+        out[t] = (th, (x - m) / sd if sd > 1e-9 else 0.0)
+    return out
+
+
+def participation(u):
+    """Si cumplió en esa guerra: en liga, su ataque; en guerra normal basta con uno (como en el índice)."""
+    return min(u["used"], u["per"]) / max(u["per"], 1) if u["cwl"] else float(u["used"] >= 1)
+
+
 def usage_rates(rows, now, skip=(), cwl=1, other=0.0):
     """Asistencia ponderada de cada jugador, en liga o en guerras normales: lo reciente manda. Devuelve {tag: (ataques, guerras)}.
     `other` es el peso de las guerras del otro tipo (0 = no cuentan): así entra todo el historial, pero lo parecido pesa más."""
@@ -148,22 +175,27 @@ def usage_rates(rows, now, skip=(), cwl=1, other=0.0):
             continue
         w = .5 ** (max(now - r["end"], 0) / (USE_HALF_DAYS * 86400)) * (1.0 if same else other)
         n[r["tag"]] += w
-        u[r["tag"]] += w * min(r["used"], r["per"]) / max(r["per"], 1)
+        # en liga, el ataque que tenía; en guerra normal basta con uno (como en el índice): participó o no
+        u[r["tag"]] += w * participation(r)
     return {t: (u[t], n[t]) for t in n}
 
 
 # ---------------- modelo ----------------
-def _features(d, dth, cwl, fresh, form_a, form_d, pos_same, eq_gap):
+def _features(d, dth, cwl, fresh, form_a, form_d, pos_same, eq_gap, st=(0.0, 0.0, 0.0, 0.0)):
     t = (dth - 13) / 4
     bins = [1.0 if max(-D_LIMIT, min(D_LIMIT, d)) == k else 0.0 for k in BINS]
-    return bins + [t, t * t, cwl, fresh, cwl * (d >= 1), t * (d == 0), t * (d > 0), form_a, form_d, pos_same, eq_gap]
+    return bins + [t, t * t, cwl, fresh, cwl * (d >= 1), t * (d == 0), t * (d > 0), form_a, form_d, pos_same, eq_gap, *st]
 
 
 class Prob:
     """Modelo ya entrenado. No necesita numpy: sólo sumas y logísticas, para que la simulación vaya rápida."""
 
-    def __init__(self, beta, th, ua, ud, form_a, form_d, eq, pct, info=None, recent_a=None, recent_d=None, hist_a=None, hist_d=None, ev_k=EV_K):
+    def __init__(self, beta, th, ua, ud, form_a, form_d, eq, pct, info=None, recent_a=None, recent_d=None, hist_a=None, hist_d=None, ev_k=EV_K,
+                 strength=None, pct_fit=None):
         self.beta, self.th, self.ua, self.ud, self.form_a, self.form_d, self.eq, self.pct = beta, th, ua, ud, form_a, form_d, eq, pct
+        self.strength = strength or {}            # {campo: {tag: (TH, z)}}; vacío si no mejora el acierto
+        self.pct_fit = pct_fit                    # destrucción por pareja (ver _fit_pct); None = la tabla media
+        self._pc = {}
         self.info = info or {}
         self.recent_a, self.recent_d = recent_a or {}, recent_d or {}     # plenos en sus últimos ataques y defensas
         self.hist_a, self.hist_d, self.ev_k = hist_a or {}, hist_d or {}, ev_k   # últimos EV_N: [(TH del otro, estrellas)]
@@ -173,6 +205,28 @@ class Prob:
     def evidence(self, a, b):
         return evidence(a["th"], b["th"], self.hist_a.get(a["tag"], ()), self.hist_d.get(b["tag"], ()))
 
+    def _st(self, a, b):
+        out = []
+        for f in STRENGTH:
+            z = self.strength.get(f) or {}
+            x, y = z.get(a["tag"]), z.get(b["tag"])
+            out += [x[1] if x and x[0] == a["th"] else 0.0, y[1] if y and y[0] == b["th"] else 0.0]
+        return out
+
+    def pct_of(self, a, b):
+        """Destrucción esperada con 0, 1, 2 y 3 estrellas para esa pareja: no es lo mismo 2★ con 99 % que con 51 %."""
+        k = (a["tag"], b["tag"], a["th"], b["th"])
+        v = self._pc.get(k)
+        if v is None:
+            F = self.pct_fit
+            if not F:
+                v = tuple(float(self.pct.get(s, self.pct.get(str(s), 0))) for s in range(4))
+            else:
+                x = (1.0, float(a["th"] - b["th"]), F["ra"].get(a["tag"], 0.0), F["rd"].get(b["tag"], 0.0))
+                v = tuple(min(99.9, max(0.0, sum(w * xi for w, xi in zip(F["w"][s], x)))) for s in range(3)) + (100.0,)
+            self._pc[k] = v
+        return v
+
     def _eq_gap(self, a, b):
         x, y = self.eq.get(a["tag"]), self.eq.get(b["tag"])
         return (x[1] if x and x[0] == a["th"] else 0.0) - (y[1] if y and y[0] == b["th"] else 0.0)
@@ -180,7 +234,7 @@ class Prob:
     def eta(self, a, b, fresh=True, cwl=True, size=15):
         d = a["th"] - b["th"]
         pos = max(-1.0, min(1.0, ((b.get("pos") or 0) - (a.get("pos") or 0)) / max(size, 1))) if d == 0 and a.get("pos") and b.get("pos") else 0.0
-        x = _features(d, b["th"], float(cwl), 1.0 if fresh else -1.0, self.form_a.get(a["tag"], 0.0), self.form_d.get(b["tag"], 0.0), pos, self._eq_gap(a, b))
+        x = _features(d, b["th"], float(cwl), 1.0 if fresh else -1.0, self.form_a.get(a["tag"], 0.0), self.form_d.get(b["tag"], 0.0), pos, self._eq_gap(a, b), self._st(a, b))
         e = sum(i * j for i, j in zip(self.beta, x)) + self.ua.get(a["tag"], 0.0) + self.ud.get(b["tag"], 0.0)
         # la evidencia se mide siempre sobre la aldea sin tocar, y se guarda: la simulación pregunta lo mismo cientos de veces
         k = (a["tag"], b["tag"], a["th"], b["th"], cwl, size, a.get("pos"), b.get("pos"))
@@ -273,13 +327,30 @@ def _prepare(rows, villages, np):
             gap[i] = (x[1] if x and x[0] == r["a_th"] else 0.0) - (z[1] if z and z[0] == r["d_th"] else 0.0)
     X = np.stack([(np.clip(d, -D_LIMIT, D_LIMIT) == k).astype(float) for k in BINS], axis=1)
     t = (dth - 13) / 4
-    X = np.concatenate([X, np.stack([t, t * t, cwl, fresh, cwl * (d >= 1), t * (d == 0), t * (d > 0), fa, fd, pos, gap], axis=1)], axis=1)
+    st = []
+    Z = {f: strength_z(villages, f) for f in STRENGTH}
+    for f in STRENGTH:
+        za, zd = np.zeros(n), np.zeros(n)
+        for i, r in enumerate(rows):
+            if now - r["end"] < RECENT_DAYS * 86400:
+                x, z = Z[f].get(r["a"]), Z[f].get(r["d"])
+                za[i] = x[1] if x and x[0] == r["a_th"] else 0.0
+                zd[i] = z[1] if z and z[0] == r["d_th"] else 0.0
+        st += [za, zd]
+    X = np.concatenate([X, np.stack([t, t * t, cwl, fresh, cwl * (d >= 1), t * (d == 0), t * (d > 0), fa, fd, pos, gap, *st], axis=1)], axis=1)
     keys_a = sorted({r["a"] for r in rows})
     keys_d = sorted({r["d"] for r in rows})
     ia, id_ = {k: i for i, k in enumerate(keys_a)}, {k: i for i, k in enumerate(keys_d)}
     return {"X": X, "y": y, "end": end, "Ia": np.array([ia[r["a"]] for r in rows], dtype=np.int64), "Id": np.array([id_[r["d"]] for r in rows], dtype=np.int64),
             "keys_a": keys_a, "keys_d": keys_d, "form_a": {k: sum(v[-FORM_N:]) / FORM_N for k, v in ha.items()}, "form_d": {k: sum(v[-FORM_N:]) / FORM_N for k, v in hd.items()}, "eq": eq,
-            "cwl": cwl}
+            "cwl": cwl, "strength": Z}
+
+
+def _no_strength(D, np):
+    """Las mismas columnas con la fuerza a cero: así se compara con y sin ella sin cambiar nada más."""
+    X = D["X"].copy()
+    X[:, -2 * len(STRENGTH):] = 0.0
+    return {**D, "X": X}
 
 
 def _fit(D, mask, hp, np, steps=STEPS, effects=True):
@@ -358,7 +429,7 @@ def _recent(rows, key):
     return {t: (len(v[-RECENT_N:]), sum(v[-RECENT_N:])) for t, v in last.items()}
 
 
-def train(rows, villages=None, hp=None, tune=True, report=True, steps=STEPS, on=None):
+def train(rows, villages=None, hp=None, tune=True, report=True, steps=STEPS, on=None, use_strength=None):
     """Entrena con todo lo conocido. Devuelve el modelo y, si hay ataques suficientes, cómo acierta sobre el futuro.
     `on(fracción, detalle)` cuenta por dónde va."""
     import numpy as np
@@ -366,7 +437,8 @@ def train(rows, villages=None, hp=None, tune=True, report=True, steps=STEPS, on=
     pct = _pct_table(rows)
     if not rows:
         return Prob(PRIOR["beta"], PRIOR["th"], {}, {}, {}, {}, equip_z(villages), pct, {"rows": 0})
-    D = _prepare(rows, villages, np)
+    D_all = _prepare(rows, villages, np)
+    D = _no_strength(D_all, np)
     last = D["end"].max()
     va_mask = D["end"] >= last - HOLDOUT_DAYS * 86400
     tr, va = ~va_mask, np.where(va_mask)[0]
@@ -374,6 +446,19 @@ def train(rows, villages=None, hp=None, tune=True, report=True, steps=STEPS, on=
     if hp is None:
         hp = _tune(D, tr, va, np, on) if tune and enough else dict(DEFAULT_HP)
     info = {"rows": len(rows), "hp": hp, "players_a": len(D["keys_a"]), "players_d": len(D["keys_d"])}
+    # nivel de la cuenta y héroes frente a su TH: se prueba con ataques futuros y entra solo si acierta más
+    use_st = bool(use_strength)       # los entrenamientos rápidos usan lo que decidió el último completo
+    if use_strength is None and report and enough and any(D_all["strength"].values()):
+        if on:
+            on(.72, "probando nivel y héroes")
+        without = _loglik(D, va, _predict(D, va, _fit(D, tr, hp, np, steps=350), np), np)
+        with_ = _loglik(D_all, va, _predict(D_all, va, _fit(D_all, tr, hp, np, steps=350), np), np)
+        use_st = with_ < without
+        info["strength"] = {"used": use_st, "error_with": round(with_, 4), "error_without": round(without, 4), "villages": len(villages)}
+    if use_st:
+        D = D_all
+    pct_fit, pct_info = _fit_pct(rows, np, tr if enough else None)
+    info["pct"] = pct_info
     if enough and report:
         if on:
             on(.75, "midiendo el acierto")
@@ -384,7 +469,53 @@ def train(rows, villages=None, hp=None, tune=True, report=True, steps=STEPS, on=
     b, ua, ud, th = fit
     ha, hd = histories(rows)
     return Prob([float(x) for x in b], [float(x) for x in th], {k: float(ua[i]) for i, k in enumerate(D["keys_a"])}, {k: float(ud[i]) for i, k in enumerate(D["keys_d"])},
-                D["form_a"], D["form_d"], D["eq"], pct, info, _recent(rows, "a"), _recent(rows, "d"), ha, hd)
+                D["form_a"], D["form_d"], D["eq"], pct, info, _recent(rows, "a"), _recent(rows, "d"), ha, hd,
+                strength=D_all["strength"] if use_st else None, pct_fit=pct_fit)
+
+
+def _fit_pct(rows, np, tr=None):
+    """Destrucción de cada ataque según sus estrellas, la diferencia de TH y cuánto suelen sacar ese atacante y esa aldea
+    por encima o por debajo de la media (últimos PCT_N, encogido con PCT_K). Una recta por nota de 0, 1 y 2★ (3★ = 100 %).
+    Medido con ataques futuros: el error baja de 12,4 a 11,7 puntos frente a la media fija por estrellas.
+    Con `tr`, además mide su error con las últimas semanas, y si no mejora a la tabla fija devuelve None."""
+    n = len(rows)
+    if n < 200:
+        return None, None
+    y = np.array([r["stars"] for r in rows])
+    pct = np.array([r["pct"] for r in rows], dtype=float)
+    order = sorted(range(n), key=lambda i: (rows[i]["end"], rows[i]["ord"]))
+
+    def build(mask):
+        mean = {s: float(pct[mask & (y == s)].mean()) if (mask & (y == s)).any() else PRIOR["pct"][str(s)] for s in range(4)}
+        ra, rd = defaultdict(list), defaultdict(list)
+        fa, fd = np.zeros(n), np.zeros(n)
+        for i in order:              # cada ataque solo ve lo anterior a él
+            r = rows[i]
+            a, d = ra[r["a"]][-PCT_N:], rd[r["d"]][-PCT_N:]
+            fa[i], fd[i] = sum(a) / (len(a) + PCT_K), sum(d) / (len(d) + PCT_K)
+            if r["stars"] < 3:
+                res = r["pct"] - mean[r["stars"]]
+                ra[r["a"]].append(res)
+                rd[r["d"]].append(res)
+        X = np.stack([np.ones(n), np.array([r["a_th"] - r["d_th"] for r in rows], dtype=float), fa, fd], axis=1)
+        W = {}
+        for s in range(3):
+            sel = mask & (y == s)
+            W[s] = [float(v) for v in np.linalg.lstsq(X[sel], pct[sel], rcond=None)[0]] if sel.sum() >= 30 else [mean[s], 0.0, 0.0, 0.0]
+        last = lambda h: {k: sum(v[-PCT_N:]) / (len(v[-PCT_N:]) + PCT_K) for k, v in h.items()}
+        return W, X, mean, last(ra), last(rd)
+    info = None
+    if tr is not None and tr.any() and (~tr).any():
+        W, X, mean, _, _ = build(tr)
+        m = (~tr) & (y < 3)
+        pred = np.array([min(99.9, max(0.0, float(X[i] @ np.array(W[y[i]])))) for i in np.where(m)[0]])
+        err, base = float(np.abs(pct[m] - pred).mean()), float(np.abs(pct[m] - np.array([mean[s] for s in y[m]])).mean())
+        info = {"error": round(err, 2), "error_table": round(base, 2), "n": int(m.sum())}
+        if err >= base:
+            return None, {**info, "used": False}
+        info["used"] = True
+    W, _, _, ra, rd = build(np.ones(n, dtype=bool))
+    return {"w": W, "ra": ra, "rd": rd}, info
 
 
 def _pct_table(rows):
